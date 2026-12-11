@@ -1,0 +1,6 @@
+name: plex-tagger
+channels:
+  - conda-forge
+dependencies:
+  - python=3.14
+  - tqdm=4.70.1

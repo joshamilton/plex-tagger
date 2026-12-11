@@ -1,0 +1,33 @@
+# macOS
+.DS_Store
+._*
+
+# Office lock files (Excel, Word)
+~$*
+
+# Editors and AI tools
+.claude/
+.cursor/
+.vscode/
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Input and output folders
+*.log
+data/
+logs/
+results/
+work/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.pyc
+*.pyo
+*.pyd
+*.so
+.Python
+.env
+.venv
