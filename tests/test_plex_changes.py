@@ -67,7 +67,7 @@ def make_arguments(source_tree, **overrides) -> argparse.Namespace:
         lossless_catalog=source_tree["catalog_source"] / "Lossless" / "catalog.db",
         lossy_catalog=source_tree["catalog_source"] / "Lossy" / "catalog.db",
         data_dir=source_tree["data"], catalog_dir=source_tree["catalog"], library="both",
-        dry_run=True, server_url=None, server_id=None, plex_token=None,
+        dry_run=True,
     )
     values.update(overrides)
     return argparse.Namespace(**values)
@@ -84,11 +84,10 @@ def test_the_context_of_a_dry_run_has_no_client(source_tree):
         context.close()
 
 
-def test_the_context_builds_a_client_unless_dry_run(source_tree):
-    arguments = make_arguments(source_tree, dry_run=False, server_url="http://127.0.0.1:1", server_id="x", plex_token="FAKE")
-    context = RunContext.from_arguments(arguments)
+def test_the_context_of_an_applying_run_has_no_client_until_the_server_is_ready(source_tree):
+    context = RunContext.from_arguments(make_arguments(source_tree, dry_run=False))
     try:
-        assert context.client is not None
+        assert context.client is None
     finally:
         context.close()
 

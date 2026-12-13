@@ -39,9 +39,9 @@ Source: the reference at https://developer.plex.tv/pms/. Every call needs an adm
 
 2. Edit many items: `PUT /library/sections/{id}/all?type=<8, 9, or 10>&id=<ids>` sets `field.value` and `field.locked` (0 or 1) for the items that match. It sets genres with `<tagtype>[n].tag.tag`. It can be called without `id` to act on all items of that type.
 
-3. Merge by title: in the call above, setting `title.value` on an album or artist merges it into an existing item with that title, or renames it if none exists. Setting `artist.title.value` and `album.title.value` moves tracks to another album or artist. Tracks are never merged, only renamed.
+3. Merge by title (not tested; the reference says so): in the call above, setting `title.value` on an album or artist merges it into an existing item with that title, or renames it if none exists. The call with `title.value` returns 400 for an album. Setting `artist.title.value` and `album.title.value` moves tracks to another album or artist. Tracks are never merged, only renamed.
 
-4. Merge by id: `PUT /library/metadata/{ids}/merge?ids=5,6`. The reference does not say which item survives. Split: `PUT /library/metadata/{ids}/split`.
+4. Merge by id: `PUT /library/metadata/{survivor}/merge?ids=<other ids, comma separated>` (tested on a test server, for artists). The item in the path survives. The items in `ids` are deleted (they answer 404 afterward), and all their albums and tracks move to the survivor, with the same counts. One call merges a group of 3 rows (`ids=6,7`). Albums that have the same title under the merged artists are not merged by Plex: they stay separate albums under the survivor. A search of the library finds the surviving artist once. Not tested: merging items of different types or of different sections. The reference does not say which item survives, so this was found by the test. Split: `PUT /library/metadata/{ids}/split` (not tested).
 
 5. Delete an item: `DELETE /library/metadata/{ids}` deletes the item "and its media". Not tested: whether that deletes files on disk. `PUT /library/sections/{id}/emptyTrash` permanently removes the metadata of missing media.
 
@@ -53,9 +53,12 @@ Source: the reference at https://developer.plex.tv/pms/. Every call needs an adm
     - `PUT /library/sections/{id}/all?type=9&id=<album>&year.value=<year>&year.locked=1` sets the year. It leaves `originally_available_at` as it was.
     - The same call with `titleSort.value=<text>&titleSort.locked=1` sets the sort title.
     - The title of an album: `PUT /library/metadata/{id}?title=<text>` or `?title.value=<text>&title.locked=1` works, and a search finds the new title right after. The `/all` call with `title.value` or `album.title.value` returns 400 for an album.
-    - Not tested: clearing a field with an empty value, a merge, the track artist, and the disc number.
+    - Merging artists: see item 4.
+    - Not tested: clearing a field with an empty value, the track artist, and the disc number.
 
 9. The API changes one item or one filtered set per call. A server that is starting answers with status 503 and a `Retry-After` header.
+
+10. Reading one item: `GET /library/metadata/{id}` answers with the item (`type`, `title`, and the section id `librarySectionID` in the container). A deleted or merged item answers 404 (tested). Listing the artists of a section: `GET /library/sections/{id}/all?type=8`, with `X-Plex-Container-Size=0` for the total only (tested). The global search `GET /hubs/search` lists same-name artists of all libraries, so a check of one library uses the section call.
 
 ## 4. What the API cannot do and SQL can
 
@@ -68,13 +71,24 @@ Source: the reference at https://developer.plex.tv/pms/. Every call needs an adm
 The utility never sends a call to the production server and never writes to the production files. One run does this:
 
 1. The owner stops the production Plex server. The utility copies the databases.
-2. API step: the copies are put into a scratch server (the test server). To do that, stop the server cleanly (`docker stop -t 60`, tested: it leaves only the two `.db` files, no `-wal` and no `-shm`), copy the two database files into its `Databases` folder, and start it. The utility sends the API calls of section 3 to the scratch server, which makes the changes with its own SQLite. Then the scratch server is stopped cleanly, so its databases are complete (tested: the `.db` file holds all the changes).
+2. API step: the copies are put into a scratch server (the test server). The utility does this itself (tested): it stops the server cleanly (`docker stop -t 60`, which leaves only the two `.db` files, no `-wal` and no `-shm`), copies the two database files into its `Databases` folder, and starts it. Docker reports the published port only while the container runs, so the address is read after the start. The token and the machine identifier of the server are read from its `Preferences.xml`. The utility sends the API calls of section 3 to the scratch server, which makes the changes with its own SQLite. Then the scratch server is stopped cleanly, so its databases are complete (tested: the `.db` file holds all the changes), and the utility copies the two files out as the finished databases and checks them (tested: the checks pass, and the web app of the scratch server shows the changes after a start).
 3. SQL step: with no server running, the utility writes the changes of section 2 into the finished database files (tested with a standard SQLite on the columns and tables that no trigger lists).
 4. The owner copies the finished files into production, and starts Plex. Any play history that production records between the copy and the copy-back is lost, so Plex stays stopped for the whole run.
 
-Tested (a test server, and a second server with another identity and no claim): the scratch server starts on a fresh copy of the databases swapped into its folder, and its API changes and the SQL changes are in the finished files after a clean stop. A server with another machine identifier opens the finished files without errors, with the same row counts. Claimed to an account and opened in the web app (on an unedited copy of the production databases), such a server showed the libraries, the artists and albums, the Home screen, the users, and played a track as the production server does. The machine identifier is not stored in the databases. While a server starts, `/identity` answers 503 until its startup maintenance is done.
+Steps for the owner to put the finished files into production (tested: the owner did them, and Plex started and showed the result; `<production-databases>` is the `Databases` folder of the production server, `<nas-address>` the address of the NAS):
+
+1. Stop Plex in Package Center. Check that it is stopped: `curl -s -m 5 http://<nas-address>:32400/identity` gives no answer.
+2. Run the utility with the defaults, so that it copies the databases of the stopped server. Check that the log ends with `Run completed successfully` and that every row of the report is `applied`. A run made while Plex was running misses the `-wal` content and loses later plays, so do not copy the finished files of such a run into production.
+3. On the NAS, save the files: `ls -la <production-databases>` (keep the listing of owners and modes), then `cp -a <production-databases>/. <backup-folder>/`.
+4. Copy the two finished files over the production files with `cp`, without deleting the old files first.
+5. Check that the sizes equal the sizes of the finished files, and that the owners and modes equal the listing of step 3.
+6. Remove the old `-wal` and `-shm` files of both databases (`rm -f`).
+7. Start Plex in Package Center. The first start can take several minutes.
+8. Check in the web app of production: the identifier in the address bar is the one of production, the counts and the examples of the rule are right, a track plays, and Home, the other libraries, and the users work.
+9. To undo: stop Plex, copy the saved files over the production files, remove the `-wal` and `-shm` files, and start Plex.
+
+Tested in production: the finished files copied over the production files, with the old `-wal` and `-shm` files removed, and Plex started on them, as in the steps above (the first rule). Tested also (a test server, and a second server with another identity and no claim): the scratch server starts on a fresh copy of the databases swapped into its folder, and its API changes and the SQL changes are in the finished files after a clean stop. A server with another machine identifier opens the finished files without errors, with the same row counts. Claimed to an account and opened in the web app (on an unedited copy of the production databases), such a server showed the libraries, the artists and albums, the Home screen, the users, and played a track as the production server does. The machine identifier is not stored in the databases. While a server starts, `/identity` answers 503 until its startup maintenance is done.
 
 Not tested:
 
-- Production accepts the finished files (the servers above were not production).
-- The owner and permissions of files copied into the production folder. The files there have mode 777 with ACLs, and Plex runs as the package user. Copy over the existing files, and remove the old `-wal` and `-shm` files before Plex starts.
+- Whether the owner and the mode of the production files stay as before after the copy. The files there have mode 777 with ACLs, and Plex runs as the package user. Plex started and ran on the copied files, so copy over the existing files, and remove the old `-wal` and `-shm` files before Plex starts.

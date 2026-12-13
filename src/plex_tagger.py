@@ -7,9 +7,11 @@
 ### URL: <https://github.com/joshamilton/plex-tagger>
 ### All rights reserved.
 ### Make the metadata of the Plex music libraries match the tags of the files.
-### Each run copies the newest databases, goes through all the rules in
-### rules/__init__.py, and applies the changes through the Plex API, unless
-### --dry-run is given. The changes are written to a report.
+### Each run copies the newest databases and goes through all the rules in
+### rules/__init__.py. Unless --dry-run is given, it puts the copies into the
+### scratch server (the test server), applies the changes through the Plex API,
+### stops the server, and writes the finished databases. The changes are written
+### to a report. It never touches the production server.
 ################################################################################
 
 ################################################################################
@@ -30,6 +32,7 @@ from tqdm import tqdm
 from plex_api import PlexServerError, add_token_filter, redact_token
 from plex_changes import REPORT_FILE_NAME, Change, RunContext, write_report
 from plex_tagger_helper import (
+    DATABASE_FILES,
     DEFAULT_CATALOG_DIR,
     DEFAULT_DATA_DIR,
     DEFAULT_LOSSLESS_CATALOG,
@@ -40,12 +43,14 @@ from plex_tagger_helper import (
     setup_logging,
 )
 from rules import RULES
+from scratch_server import DEFAULT_TEST_SERVER_DIR, ScratchServer, remove_finished_databases
 
 ################################################################################
 ### Constants
 ################################################################################
 
 DEFAULT_OUTPUT_DIR = Path("results") / "plex_tagger"
+FINISHED_FOLDER_NAME = "finished"
 
 logger = logging.getLogger(__name__)
 
@@ -65,9 +70,10 @@ def parse_arguments() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
             "Make the metadata of the Plex music libraries match the tags of the files. "
-            "Each run copies the newest databases, goes through all the rules in order, "
-            "and applies the changes through the Plex API. With --dry-run nothing is "
-            "changed in Plex. The changes are written to a report. The rules are: "
+            "Each run copies the newest databases and goes through all the rules in order. "
+            "It puts the copies into the scratch server (the test server), applies the changes "
+            "through the Plex API, stops the server, and writes the finished databases. "
+            "With --dry-run no server is started. The changes are written to a report. The rules are: "
             + "; ".join(f"{module.NAME} ({module.HELP})" for module in RULES)
         ),
         epilog="For more information, see README.md",
@@ -107,41 +113,29 @@ def parse_arguments() -> argparse.Namespace:
         help="Libraries the rules work on: lossless, lossy, or both (default: both)",
     )
 
-    server = parser.add_argument_group("Scratch Plex server (required unless --dry-run)")
+    server = parser.add_argument_group("Scratch Plex server (not used with --dry-run)")
     server.add_argument(
-        "--server-url",
-        type=str,
-        default=None,
-        metavar="URL",
-        help="Address of the scratch server, for example http://<nas-address>:<test-port> (default: none)",
-    )
-    server.add_argument(
-        "--server-id",
-        type=str,
-        default=None,
-        metavar="ID",
-        help="Machine identifier that the scratch server at --server-url must report (default: none)",
-    )
-    server.add_argument(
-        "--plex-token",
-        type=str,
-        default=None,
-        metavar="TOKEN",
-        help="Plex token for the scratch server (default: none)",
+        "--test-server-dir",
+        type=Path,
+        default=DEFAULT_TEST_SERVER_DIR,
+        metavar="DIR",
+        help="Folder of the test server on the mounted share, the folder that holds config/ "
+        f"(default: {DEFAULT_TEST_SERVER_DIR})",
     )
 
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Copy the newest databases, read them, and write the report; change nothing in Plex "
-        "(default: apply the changes)",
+        help="Copy the newest databases, read them, and write the report; start no server and change "
+        "nothing (default: apply the changes on the scratch server)",
     )
     parser.add_argument(
         "--output-dir",
         type=Path,
         default=DEFAULT_OUTPUT_DIR,
         metavar="DIR",
-        help=f"Folder for the report (default: {DEFAULT_OUTPUT_DIR})",
+        help=f"Folder for the report, and for the finished databases in its folder {FINISHED_FOLDER_NAME} "
+        f"(default: {DEFAULT_OUTPUT_DIR})",
     )
     parser.add_argument(
         "--log-level",
@@ -165,32 +159,8 @@ def parse_arguments() -> argparse.Namespace:
     return parser.parse_args()
 
 ################################################################################
-### Checks before the run
+### Check before the run
 ################################################################################
-
-def check_arguments(args: argparse.Namespace) -> None:
-    """Stop with exit 2 when a run that applies changes lacks a server option.
-
-    The message names the missing options and never shows the token.
-
-    Args:
-        args: The parsed arguments
-    """
-    if args.dry_run:
-        return
-    missing = [
-        option
-        for option, value in (
-            ("--server-url", args.server_url),
-            ("--server-id", args.server_id),
-            ("--plex-token", args.plex_token),
-        )
-        if not value
-    ]
-    if missing:
-        logger.error(f"A run without --dry-run needs {', '.join(missing)}")
-        sys.exit(2)
-
 
 def check_rule_methods(rules: list[ModuleType], dry_run: bool) -> None:
     """Stop with exit 1 when a run that applies changes holds a rule that needs SQL.
@@ -226,7 +196,7 @@ def run_changes(module: ModuleType, changes: list[Change], context: RunContext) 
     Returns:
         True if every change was applied
     """
-    token = context.args.plex_token
+    token = context.client.token if context.client is not None else None
     for change in tqdm(changes, desc=f"Applying {module.NAME}", disable=not changes):
         try:
             module.apply_change(change, context)
@@ -269,6 +239,45 @@ def run_rules(context: RunContext, rules: list[ModuleType], report_path: Path) -
     finally:
         write_report(report, report_path)
 
+def run_on_scratch_server(
+    context: RunContext, scratch: ScratchServer, rules: list[ModuleType], report_path: Path, finished_dir: Path
+) -> bool:
+    """Run the rules on the scratch server, and write the finished databases.
+
+    The steps: stop the server, put the working copies into it, start it, apply
+    the changes of the rules, stop it cleanly, and copy its databases to the
+    finished folder. After a failed change or an error the server is stopped and
+    no finished databases are written.
+
+    Args:
+        context: The context of the run
+        scratch: The scratch server
+        rules: The rule modules, in order
+        report_path: The CSV file for the report
+        finished_dir: The folder for the finished databases
+
+    Returns:
+        True if every change was applied and the finished databases are written
+    """
+    remove_finished_databases(finished_dir)
+    scratch.stop()
+    try:
+        scratch.load_databases({label: context.paths[label] for label in DATABASE_FILES})
+        scratch.start_and_wait()
+        context.client = scratch.client
+        succeeded = run_rules(context, rules, report_path)
+    except BaseException:
+        # Leave no server running on a half-finished run. Keep the first error.
+        try:
+            scratch.stop()
+        except Exception as e:
+            logger.error(f"The scratch server could not be stopped: {e}")
+        raise
+    scratch.stop()
+    if succeeded:
+        scratch.write_finished_databases(finished_dir)
+    return succeeded
+
 ################################################################################
 ### Main function
 ################################################################################
@@ -277,18 +286,24 @@ def main() -> None:
     """Run the utility: parse arguments, copy the databases, run the rules, write the report."""
     args = parse_arguments()
     setup_logging(args.log_level, args.log_file)
-    # The log never holds the token, even in an error message or a traceback.
-    add_token_filter(args.plex_token)
-
     context = None
     try:
-        check_arguments(args)
         check_rule_methods(RULES, args.dry_run)
-        logger.info(f"Run started ({'dry run' if args.dry_run else 'changes are applied'})")
+        logger.info(f"Run started ({'dry run' if args.dry_run else 'changes are applied on the scratch server'})")
+        scratch = None
+        if not args.dry_run:
+            # Read the settings first, so that a missing folder stops the run before any copy.
+            scratch = ScratchServer(args.test_server_dir)
+            # The token is known only now. The log never holds it.
+            add_token_filter(scratch.token)
         context = RunContext.from_arguments(args)
-        if context.client is not None:
-            context.client.check_identity(args.server_id)
-        succeeded = run_rules(context, RULES, args.output_dir / REPORT_FILE_NAME)
+        report_path = args.output_dir / REPORT_FILE_NAME
+        if scratch is None:
+            succeeded = run_rules(context, RULES, report_path)
+        else:
+            succeeded = run_on_scratch_server(
+                context, scratch, RULES, report_path, args.output_dir / FINISHED_FOLDER_NAME
+            )
         if not succeeded:
             sys.exit(1)
         logger.info("Run completed successfully")

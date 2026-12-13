@@ -8,6 +8,7 @@
 
 import csv
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -16,8 +17,6 @@ import plex_tagger
 from plex_changes import Change
 
 from conftest import FAKE_SERVER_ID, FAKE_TOKEN
-
-SERVER_OPTIONS = ["--server-id", FAKE_SERVER_ID, "--plex-token", FAKE_TOKEN]
 
 
 def read_report(tree) -> list[dict]:
@@ -59,7 +58,7 @@ def test_defaults(monkeypatch):
     assert str(args.data_dir) == "data/plex_db"
     assert str(args.catalog_dir) == "data/catalogs"
     assert args.library == "both"
-    assert args.server_url is None and args.server_id is None and args.plex_token is None
+    assert str(args.test_server_dir) == "/Volumes/docker/plex-test"
     assert args.dry_run is True
     assert str(args.output_dir) == "results/plex_tagger"
     assert args.log_level == "INFO"
@@ -83,27 +82,25 @@ def test_help_exits_with_0(run_main, capsys):
 ### Exit codes
 ################################################################################
 
-def test_a_run_without_options_exits_2_and_copies_nothing(run_main, base_arguments, source_tree):
-    assert run_main(base_arguments) == 2
+def test_an_applying_run_without_the_test_server_folder_exits_3_and_copies_nothing(
+    run_main, base_arguments, source_tree, tmp_path
+):
+    assert run_main(base_arguments + ["--test-server-dir", str(tmp_path / "not-mounted")]) == 3
+    assert "not-mounted" in source_tree["log"].read_text()
     assert not source_tree["data"].exists()
     assert not source_tree["catalog"].exists()
 
 
-@pytest.mark.parametrize("given,missing", [
-    (["--server-url", "http://127.0.0.1:1", "--server-id", "x"], "--plex-token"),
-    (["--server-url", "http://127.0.0.1:1", "--plex-token", FAKE_TOKEN], "--server-id"),
-    (["--server-id", "x", "--plex-token", FAKE_TOKEN], "--server-url"),
-])
-def test_a_missing_server_option_exits_2_and_names_it(run_main, base_arguments, source_tree, given, missing):
-    assert run_main(base_arguments + given) == 2
-    log = source_tree["log"].read_text()
-    assert missing in log
-    assert FAKE_TOKEN not in log
+def test_an_applying_run_without_a_token_in_the_preferences_exits_4_and_copies_nothing(
+    run_main, base_arguments, source_tree, server_folder
+):
+    server_folder.preferences.write_text('<Preferences ProcessedMachineIdentifier="x" />')
+    assert run_main(base_arguments + ["--test-server-dir", str(server_folder.dir)]) == 4
     assert not source_tree["data"].exists()
 
 
-def test_a_dry_run_needs_no_server_options(run_main, base_arguments, source_tree):
-    assert run_main(base_arguments + ["--dry-run"]) == 0
+def test_a_dry_run_needs_no_test_server_folder(run_main, base_arguments, source_tree, tmp_path):
+    assert run_main(base_arguments + ["--dry-run", "--test-server-dir", str(tmp_path / "not-mounted")]) == 0
     assert read_report(source_tree) == []
 
 
@@ -148,7 +145,7 @@ def test_a_dry_run_copies_the_databases_writes_the_report_and_the_log(run_main, 
     assert (source_tree["catalog"] / "lossy_catalog.db").exists()
     assert (source_tree["output"] / "plex_tagger_changes.csv").read_text().startswith("rule,library,")
     log = source_tree["log"].read_text()
-    assert "duplicate-artists: the rule is not implemented" in log
+    assert "duplicate-artists: 0 group(s) of duplicate artists" in log
     assert "Run completed successfully" in log
 
 
@@ -170,36 +167,96 @@ def test_the_library_option_limits_the_libraries_in_the_log(run_main, base_argum
     assert "The lossless library" not in log
 
 ################################################################################
-### Identity check
+### Scratch server
 ################################################################################
 
-def test_the_right_server_id_runs_to_the_end(run_main, base_arguments, source_tree, fake_server):
-    assert run_main(base_arguments + ["--server-url", fake_server.url] + SERVER_OPTIONS) == 0
+def test_an_applying_run_stops_loads_starts_stops_and_writes_the_finished_databases(
+    run_main, base_arguments, source_tree, scratch_setup
+):
+    assert run_main(base_arguments + scratch_setup.arguments) == 0
+    assert scratch_setup.docker.verbs() == ["stop", "start", "context", "port", "stop"]
     assert "Identity check passed" in source_tree["log"].read_text()
     assert read_report(source_tree) == []
+    finished = source_tree["output"] / "finished"
+    assert sorted(path.name for path in finished.iterdir()) == [
+        "com.plexapp.plugins.library.blobs.db", "com.plexapp.plugins.library.db",
+    ]
+    # The scratch server holds the working copies that the run made.
+    for name in ("com.plexapp.plugins.library.db", "com.plexapp.plugins.library.blobs.db"):
+        assert (scratch_setup.database_dir / name).read_bytes() == (source_tree["data"] / name).read_bytes()
 
 
-def test_a_wrong_server_id_exits_1_and_sends_no_token(run_main, base_arguments, source_tree, fake_server):
-    arguments = base_arguments + ["--server-url", fake_server.url, "--server-id", "production-id", "--plex-token", FAKE_TOKEN]
-    assert run_main(arguments) == 1
+def test_the_docker_commands_all_name_the_test_container(run_main, base_arguments, scratch_setup):
+    assert run_main(base_arguments + scratch_setup.arguments) == 0
+    for command in scratch_setup.docker.commands:
+        assert command[0] in ("stop", "start", "port", "context")
+        if command[0] != "context":
+            assert "plex-test" in command
+
+
+def test_a_dry_run_starts_no_server(run_main, base_arguments, scratch_setup):
+    assert run_main(base_arguments + scratch_setup.arguments + ["--dry-run"]) == 0
+    assert scratch_setup.docker.commands == []
+    assert scratch_setup.server.requests == []
+    assert not (Path(scratch_setup.dir) / "finished").exists()
+
+
+def test_a_wrong_server_exits_1_stops_the_server_and_writes_no_finished_databases(
+    run_main, base_arguments, source_tree, scratch_setup, fake_server
+):
+    fake_server.machine_identifier = "production-id"
+    assert run_main(base_arguments + scratch_setup.arguments) == 1
     log = source_tree["log"].read_text()
     assert "production-id" in log and FAKE_SERVER_ID in log
     assert FAKE_TOKEN not in log
     assert all("X-Plex-Token" not in headers for _, _, headers in fake_server.requests)
-    # Nothing is sent but the identity request.
-    assert [path for _, path, _ in fake_server.requests] == ["/identity"]
+    assert [path for _, path, _ in fake_server.requests] == ["/identity", "/identity"]
+    assert scratch_setup.docker.verbs()[-1] == "stop"
+    assert not (source_tree["output"] / "finished").exists()
 
 
-def test_a_server_that_does_not_answer_exits_1(run_main, base_arguments, closed_server_url):
-    assert run_main(base_arguments + ["--server-url", closed_server_url] + SERVER_OPTIONS) == 1
+def test_a_server_that_does_not_answer_exits_1_and_is_stopped(run_main, base_arguments, source_tree, scratch_setup, fake_server):
+    fake_server.unavailable_answers = 10**6
+    assert run_main(base_arguments + scratch_setup.arguments) == 1
+    assert scratch_setup.docker.verbs()[-1] == "stop"
+    assert not (source_tree["output"] / "finished").exists()
 
 
-def test_a_wrong_server_stops_the_run_before_any_rule(run_main, base_arguments, fake_server, monkeypatch):
+def test_a_wrong_server_stops_the_run_before_any_rule(run_main, base_arguments, scratch_setup, fake_server, monkeypatch):
     rule = make_rule(changes=2)
     monkeypatch.setattr(plex_tagger, "RULES", [rule])
-    arguments = base_arguments + ["--server-url", fake_server.url, "--server-id", "production-id", "--plex-token", FAKE_TOKEN]
-    assert run_main(arguments) == 1
+    fake_server.machine_identifier = "production-id"
+    assert run_main(base_arguments + scratch_setup.arguments) == 1
     assert rule.applied == []
+
+
+def test_the_production_port_stops_the_run_before_any_request_and_the_server_is_stopped(
+    run_main, base_arguments, source_tree, scratch_setup
+):
+    scratch_setup.docker.port = 32400
+    assert run_main(base_arguments + scratch_setup.arguments) == 1
+    assert scratch_setup.server.requests == []
+    assert scratch_setup.docker.verbs()[-1] == "stop"
+
+
+def test_a_wal_file_after_the_first_stop_stops_the_run_before_the_copy(run_main, base_arguments, source_tree, scratch_setup):
+    scratch_setup.docker.leave_wal_after_stop = True
+    assert run_main(base_arguments + scratch_setup.arguments) == 1
+    assert scratch_setup.docker.verbs() == ["stop"]
+    assert (scratch_setup.database_dir / "com.plexapp.plugins.library.db").read_bytes() != (
+        source_tree["data"] / "com.plexapp.plugins.library.db"
+    ).read_bytes()
+
+
+def test_old_finished_databases_are_removed_at_the_start_of_an_applying_run(
+    run_main, base_arguments, source_tree, scratch_setup
+):
+    finished = source_tree["output"] / "finished"
+    finished.mkdir(parents=True)
+    (finished / "com.plexapp.plugins.library.db").write_bytes(b"old")
+    scratch_setup.docker.leave_wal_after_stop = True
+    assert run_main(base_arguments + scratch_setup.arguments) == 1
+    assert not (finished / "com.plexapp.plugins.library.db").exists()
 
 ################################################################################
 ### Run loop
@@ -214,21 +271,21 @@ def test_every_rule_runs_in_order(run_main, base_arguments, source_tree, monkeyp
     assert first.applied == [] and second.applied == []
 
 
-def test_changes_are_applied_and_marked_applied(run_main, base_arguments, source_tree, fake_server, monkeypatch):
+def test_changes_are_applied_and_marked_applied(run_main, base_arguments, source_tree, scratch_setup, monkeypatch):
     rule = make_rule(changes=3)
     monkeypatch.setattr(plex_tagger, "RULES", [rule])
-    assert run_main(base_arguments + ["--server-url", fake_server.url] + SERVER_OPTIONS) == 0
+    assert run_main(base_arguments + scratch_setup.arguments) == 0
     assert rule.applied == ["0", "1", "2"]
     assert [row["status"] for row in read_report(source_tree)] == ["applied"] * 3
 
 
 def test_the_first_failed_change_stops_the_run_and_the_report_is_written(
-    run_main, base_arguments, source_tree, fake_server, monkeypatch
+    run_main, base_arguments, source_tree, scratch_setup, monkeypatch
 ):
     failing = make_rule(changes=4, fail_at=1, name="failing")
     later = make_rule(changes=1, name="later")
     monkeypatch.setattr(plex_tagger, "RULES", [failing, later])
-    assert run_main(base_arguments + ["--server-url", fake_server.url] + SERVER_OPTIONS) == 1
+    assert run_main(base_arguments + scratch_setup.arguments) == 1
     rows = read_report(source_tree)
     assert [row["status"] for row in rows] == ["applied", "failed", "planned", "planned"]
     assert rows[1]["message"] == "the change failed"
@@ -236,13 +293,17 @@ def test_the_first_failed_change_stops_the_run_and_the_report_is_written(
     assert later.applied == []
     # The later rule did not run, so it has no row in the report.
     assert "later" not in [row["rule"] for row in rows]
+    # The server is stopped, and no finished databases are written.
+    assert scratch_setup.docker.verbs()[-1] == "stop"
+    assert not (source_tree["output"] / "finished").exists()
 
 
-def test_a_rule_that_needs_sql_stops_a_run_that_applies_changes(run_main, base_arguments, source_tree, fake_server, monkeypatch):
+def test_a_rule_that_needs_sql_stops_a_run_that_applies_changes(run_main, base_arguments, source_tree, scratch_setup, monkeypatch):
     monkeypatch.setattr(plex_tagger, "RULES", [make_rule(changes=1, method="sql")])
-    assert run_main(base_arguments + ["--server-url", fake_server.url] + SERVER_OPTIONS) == 1
+    assert run_main(base_arguments + scratch_setup.arguments) == 1
     assert "SQL changes are not supported yet" in source_tree["log"].read_text()
     assert not source_tree["data"].exists()
+    assert scratch_setup.docker.commands == []
     # In a dry run the same rule is fine.
     assert run_main(base_arguments + ["--dry-run"]) == 0
 
@@ -251,12 +312,12 @@ def test_a_rule_that_needs_sql_stops_a_run_that_applies_changes(run_main, base_a
 ################################################################################
 
 def test_the_token_is_not_in_the_log_the_report_or_the_output(
-    run_main, base_arguments, source_tree, fake_server, monkeypatch, capsys
+    run_main, base_arguments, source_tree, scratch_setup, monkeypatch, capsys
 ):
     # The failing rule puts the token in its error message, which is the worst case.
     rule = make_rule(changes=2, fail_at=0, error_text=f"the server said no to {FAKE_TOKEN}")
     monkeypatch.setattr(plex_tagger, "RULES", [rule])
-    assert run_main(base_arguments + ["--server-url", fake_server.url] + SERVER_OPTIONS + ["--log-level", "DEBUG"]) == 1
+    assert run_main(base_arguments + scratch_setup.arguments + ["--log-level", "DEBUG"]) == 1
     output = capsys.readouterr()
     assert FAKE_TOKEN not in source_tree["log"].read_text()
     assert FAKE_TOKEN not in (source_tree["output"] / "plex_tagger_changes.csv").read_text()
@@ -265,19 +326,19 @@ def test_the_token_is_not_in_the_log_the_report_or_the_output(
     assert "[token removed]" in read_report(source_tree)[0]["message"]
 
 
-def test_the_token_is_not_in_the_log_after_an_unexpected_error(run_main, base_arguments, source_tree, fake_server, monkeypatch, capsys):
+def test_the_token_is_not_in_the_log_after_an_unexpected_error(run_main, base_arguments, source_tree, scratch_setup, monkeypatch, capsys):
     def broken(context, rules, report_path):
         raise KeyError(f"unexpected {FAKE_TOKEN}")
 
     monkeypatch.setattr(plex_tagger, "run_rules", broken)
-    assert run_main(base_arguments + ["--server-url", fake_server.url] + SERVER_OPTIONS) == 1
+    assert run_main(base_arguments + scratch_setup.arguments) == 1
     output = capsys.readouterr()
     assert "Unexpected error" in source_tree["log"].read_text()
     assert FAKE_TOKEN not in source_tree["log"].read_text()
     assert FAKE_TOKEN not in output.err
 
 
-def test_the_token_is_not_in_the_log_of_a_plain_run(run_main, base_arguments, source_tree, fake_server, capsys):
-    assert run_main(base_arguments + ["--server-url", fake_server.url] + SERVER_OPTIONS + ["--log-level", "DEBUG"]) == 0
+def test_the_token_is_not_in_the_log_of_a_plain_run(run_main, base_arguments, source_tree, scratch_setup, capsys):
+    assert run_main(base_arguments + scratch_setup.arguments + ["--log-level", "DEBUG"]) == 0
     assert FAKE_TOKEN not in source_tree["log"].read_text()
     assert FAKE_TOKEN not in capsys.readouterr().err

@@ -2,9 +2,10 @@
 ### conftest.py
 ### Copyright (c) 2026, Joshua J. Hamilton
 ### Shared test setup: small fake SQLite databases in a temporary folder, a
-### local HTTP stub that answers /identity like a Plex server, and a helper that
-### runs the main function of plex_tagger.py. No test uses the NAS or a Plex
-### server, and every token in a test is fake.
+### local HTTP stub that answers like a Plex server (/identity, one item, and the
+### merge call), a fake Docker function and a fake folder of the test server, and
+### a helper that runs the main function of plex_tagger.py. No test uses the NAS
+### or a Plex server, and every token in a test is fake.
 ################################################################################
 
 ################################################################################
@@ -16,6 +17,7 @@ import logging
 import sqlite3
 import sys
 import threading
+from types import SimpleNamespace
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Callable, Optional
@@ -23,6 +25,7 @@ from typing import Callable, Optional
 import pytest
 
 import plex_tagger
+import scratch_server
 
 ################################################################################
 ### Constants
@@ -30,6 +33,10 @@ import plex_tagger
 
 FAKE_TOKEN = "FAKE-TOKEN-0123456789"
 FAKE_SERVER_ID = "fake-server-id-aaaa"
+
+# Fast waits for the tests that start the fake scratch server.
+TEST_POLL_SECONDS = 0.01
+TEST_WAIT_SECONDS = 0.3
 
 # The folders of the fake Plex library database: one section per music library,
 # and two sections that are not music.
@@ -95,6 +102,8 @@ def make_library_database() -> Callable[..., Path]:
         statements = [
             "CREATE TABLE library_sections (id INTEGER PRIMARY KEY, section_type INTEGER)",
             "CREATE TABLE section_locations (id INTEGER PRIMARY KEY, library_section_id INTEGER, root_path TEXT)",
+            "CREATE TABLE metadata_items (id INTEGER PRIMARY KEY, library_section_id INTEGER, parent_id INTEGER, "
+            "metadata_type INTEGER, title TEXT)",
         ]
         for section_id, section_type, root_path in FAKE_SECTIONS if sections is None else sections:
             statements.append(f"INSERT INTO library_sections VALUES ({section_id}, {section_type})")
@@ -144,44 +153,87 @@ def source_tree(tmp_path, make_library_database, make_catalog_database) -> dict[
 ################################################################################
 
 class FakePlexServer:
-    """A local HTTP server that answers /identity, in a thread.
+    """A local HTTP server that answers like a Plex server, in a thread.
+
+    It answers /identity (after some 503 answers, like a starting server),
+    GET /library/metadata/<id> for the artists it holds, and the merge call.
 
     Attributes:
         machine_identifier: The identifier the server reports
+        unavailable_answers: How many /identity requests still get 503
+        artists: The artists it holds, by row id: (title, section id)
+        merge_removes: False makes the merge call answer 200 and change nothing
+        merge_status: The status of the answer to the merge call
         requests: The (method, path, headers) of every request received
         url: The address of the server
     """
 
-    def __init__(self, machine_identifier: str = FAKE_SERVER_ID) -> None:
+    def __init__(self, machine_identifier: Optional[str] = FAKE_SERVER_ID, unavailable_answers: int = 0) -> None:
         """Start the server on a free port of the local machine.
 
         Args:
             machine_identifier: The identifier the server reports
+            unavailable_answers: How many /identity requests answer 503 before the first good answer
         """
         self.machine_identifier = machine_identifier
+        self.unavailable_answers = unavailable_answers
+        self.artists: dict[int, tuple[str, int]] = {}
+        self.merge_removes = True
+        self.merge_status = 200
         self.requests: list[tuple[str, str, dict]] = []
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
+            def send_json(self, status: int, body: dict) -> None:
+                data = json.dumps(body).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def send_empty(self, status: int) -> None:
+                self.send_response(status)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
             def do_GET(self):
                 outer.requests.append(("GET", self.path, dict(self.headers)))
                 if self.path == "/identity":
-                    body = json.dumps({"MediaContainer": {"machineIdentifier": outer.machine_identifier}}).encode()
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(body)))
-                    self.end_headers()
-                    self.wfile.write(body)
+                    if outer.unavailable_answers > 0:
+                        outer.unavailable_answers -= 1
+                        self.send_empty(503)
+                    else:
+                        self.send_json(200, {"MediaContainer": {"machineIdentifier": outer.machine_identifier}})
+                elif self.path.startswith("/library/metadata/"):
+                    row_id = int(self.path.rsplit("/", 1)[-1])
+                    if row_id in outer.artists:
+                        title, section = outer.artists[row_id]
+                        item = {"ratingKey": str(row_id), "type": "artist", "title": title}
+                        self.send_json(200, {"MediaContainer": {"size": 1, "librarySectionID": section, "Metadata": [item]}})
+                    else:
+                        self.send_empty(404)
                 else:
-                    self.send_response(404)
-                    self.send_header("Content-Length", "0")
-                    self.end_headers()
+                    self.send_empty(404)
+
+            def do_PUT(self):
+                outer.requests.append(("PUT", self.path, dict(self.headers)))
+                path, _, query = self.path.partition("?")
+                parts = path.split("/")
+                if len(parts) == 5 and parts[1:3] == ["library", "metadata"] and parts[4] == "merge":
+                    if outer.merge_status == 200 and outer.merge_removes:
+                        for other in query.removeprefix("ids=").split(","):
+                            outer.artists.pop(int(other), None)
+                    self.send_empty(outer.merge_status)
+                else:
+                    self.send_empty(404)
 
             def log_message(self, format, *args):
                 pass
 
         self.server = HTTPServer(("127.0.0.1", 0), Handler)
         self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        self.port = self.server.server_address[1]
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
 
@@ -207,6 +259,115 @@ def closed_server_url() -> str:
     url = server.url
     server.stop()
     return url
+
+################################################################################
+### Fake scratch server (Docker and the folder of the test server)
+################################################################################
+
+class FakeDocker:
+    """A stand-in for scratch_server.run_docker. It records the commands.
+
+    Attributes:
+        commands: The arguments of every command received
+        port: The port that "docker port" reports while the container runs
+        running: Whether the container runs (a stopped container reports no port)
+        leave_wal_after_stop: True leaves a -wal file next to the database after "stop"
+        database_dir: The Databases folder of the fake test server
+    """
+
+    def __init__(self, port: int, database_dir: Path) -> None:
+        """Keep the port and the folder.
+
+        Args:
+            port: The port that "docker port" reports
+            database_dir: The Databases folder of the fake test server
+        """
+        self.commands: list[list[str]] = []
+        self.port = port
+        self.database_dir = database_dir
+        self.leave_wal_after_stop = False
+        self.running = True
+
+    def __call__(self, arguments: list[str]) -> str:
+        self.commands.append(list(arguments))
+        if arguments[:2] == ["context", "inspect"]:
+            return "ssh://someone@127.0.0.1\n"
+        if arguments[0] == "start":
+            self.running = True
+        if arguments[0] == "stop":
+            self.running = False
+        if arguments[0] == "port":
+            # Docker reports no port for a stopped container.
+            return f"0.0.0.0:{self.port}\n[::]:{self.port}\n" if self.running else ""
+        if arguments[0] == "stop" and self.leave_wal_after_stop:
+            (self.database_dir / "com.plexapp.plugins.library.db-wal").write_bytes(b"leftover")
+        return ""
+
+    def verbs(self) -> list[str]:
+        """The first word of each command, in order."""
+        return [command[0] for command in self.commands]
+
+
+def make_server_folder(root: Path, token: str = FAKE_TOKEN, identifier: str = FAKE_SERVER_ID) -> SimpleNamespace:
+    """Build the folder of a fake test server: Preferences.xml and two database files.
+
+    Args:
+        root: The folder of the test server (it holds config/)
+        token: The token in Preferences.xml
+        identifier: The machine identifier in Preferences.xml
+
+    Returns:
+        The folder (dir), its Databases folder (database_dir), and Preferences.xml (preferences)
+    """
+    server_folder = root / scratch_server.SERVER_FOLDER
+    database_dir = server_folder / scratch_server.DATABASE_FOLDER
+    database_dir.mkdir(parents=True)
+    preferences = server_folder / scratch_server.PREFERENCES_FILE
+    preferences.write_text(
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        f'<Preferences PlexOnlineToken="{token}" ProcessedMachineIdentifier="{identifier}" />\n'
+    )
+    build_database(database_dir / "com.plexapp.plugins.library.db", ["CREATE TABLE old_state (x)"])
+    build_database(database_dir / "com.plexapp.plugins.library.blobs.db", ["CREATE TABLE old_blobs (x)"])
+    return SimpleNamespace(dir=root, database_dir=database_dir, preferences=preferences)
+
+
+class FakeClock:
+    """A clock that moves only when a program sleeps, so that waits take no real time."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.now += seconds
+
+
+@pytest.fixture
+def server_folder(tmp_path) -> SimpleNamespace:
+    """A fake folder of the test server in a temporary folder."""
+    return make_server_folder(tmp_path / "docker" / "plex-test")
+
+
+@pytest.fixture
+def scratch_setup(server_folder, fake_server, monkeypatch) -> SimpleNamespace:
+    """Make plex_tagger.py control the fake test server: a fake Docker, and short waits.
+
+    Returns:
+        The fake folder (dir, database_dir), the fake Docker (docker), the stub (server), and
+        the options to add to a run (arguments)
+    """
+    docker = FakeDocker(fake_server.port, server_folder.database_dir)
+    monkeypatch.setattr(scratch_server, "run_docker", docker)
+    monkeypatch.setattr(scratch_server, "POLL_SECONDS", TEST_POLL_SECONDS)
+    monkeypatch.setattr(scratch_server, "SETTLE_SECONDS", TEST_WAIT_SECONDS)
+    monkeypatch.setattr(scratch_server, "START_SECONDS", TEST_WAIT_SECONDS)
+    return SimpleNamespace(
+        dir=server_folder.dir, database_dir=server_folder.database_dir, docker=docker, server=fake_server,
+        arguments=["--test-server-dir", str(server_folder.dir)],
+    )
 
 ################################################################################
 ### Running the utility

@@ -1,0 +1,358 @@
+#!/usr/bin/env python
+################################################################################
+### scratch_server.py
+### Copyright (c) 2026, Joshua J. Hamilton
+### Email: <joshamilton@gmail.com>
+### URL: <https://www.linkedin.com/in/joshamilton/>
+### URL: <https://github.com/joshamilton/plex-tagger>
+### All rights reserved.
+### The control of the scratch Plex server (the test server plex-test): stop it,
+### put the working copies of the databases into it, start it, wait until it is
+### ready, and copy the finished databases out after a clean stop. Every Docker
+### command goes through run_docker, which allows four commands only, always
+### with the Docker context of the NAS.
+################################################################################
+
+################################################################################
+### Import packages
+################################################################################
+
+# Standard library imports
+import logging
+import subprocess
+import time
+import xml.etree.ElementTree as ElementTree
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable, Optional
+from urllib.parse import urlparse
+
+# Local imports
+from plex_api import PlexClient, PlexServerError
+from plex_tagger_helper import DATABASE_FILES, check_database, copy_and_check, copy_file
+
+################################################################################
+### Constants
+################################################################################
+
+# The folder of the test server on the share that the Mac mounts. It is the
+# folder that holds config/ (see "Test server" in the README).
+DEFAULT_TEST_SERVER_DIR = Path("/Volumes/docker/plex-test")
+
+# Docker settings. They are not options: the utility controls this one container only.
+DOCKER_CONTEXT = "synology"
+CONTAINER_NAME = "plex-test"
+CONTAINER_PORT = "32400/tcp"
+STOP_TIMEOUT_SECONDS = 60
+PRODUCTION_PORT = 32400
+
+# The longest time that one Docker command may take, by command.
+DOCKER_COMMAND_SECONDS = {"stop": 180, "start": 120}
+DOCKER_DEFAULT_SECONDS = 60
+
+# Waits. The listing of the share lags for seconds after a stop or a copy.
+SETTLE_SECONDS = 120
+START_SECONDS = 900
+POLL_SECONDS = 5
+
+# Where the files are, below the folder of the test server.
+SERVER_FOLDER = Path("config") / "Library" / "Application Support" / "Plex Media Server"
+PREFERENCES_FILE = "Preferences.xml"
+DATABASE_FOLDER = Path("Plug-in Support") / "Databases"
+
+logger = logging.getLogger(__name__)
+
+################################################################################
+### Docker function
+################################################################################
+
+def run_docker(arguments: list[str]) -> str:
+    """Run one Docker command against the NAS and return what it prints.
+
+    The command always starts with "docker --context synology". It is refused
+    unless it is "stop", "start", or "port" for the container plex-test, or
+    "context inspect" (which reads the address of the NAS).
+
+    Args:
+        arguments: The arguments after "docker --context synology"
+
+    Returns:
+        The standard output of the command
+
+    Raises:
+        PlexServerError: If the command is not allowed, cannot run, takes too long, or fails
+    """
+    allowed = (
+        arguments[:1] in (["stop"], ["start"], ["port"]) and CONTAINER_NAME in arguments
+    ) or arguments[:2] == ["context", "inspect"]
+    if not allowed:
+        raise PlexServerError(f"Refused a Docker command that is not allowed: {' '.join(arguments)}")
+    command = ["docker", "--context", DOCKER_CONTEXT] + arguments
+    seconds = DOCKER_COMMAND_SECONDS.get(arguments[0], DOCKER_DEFAULT_SECONDS)
+    logger.info(f"Running: {' '.join(command)}")
+    try:
+        completed = subprocess.run(command, capture_output=True, text=True, timeout=seconds, check=False)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise PlexServerError(f"{' '.join(command)} could not run: {e}") from None
+    if completed.returncode != 0:
+        raise PlexServerError(f"{' '.join(command)} failed: {completed.stderr.strip()}")
+    return completed.stdout
+
+################################################################################
+### Settings of the test server
+################################################################################
+
+@dataclass
+class ServerSettings:
+    """What the test server holds in Preferences.xml.
+
+    Attributes:
+        token: The Plex token of the server (never printed or logged)
+        machine_identifier: The identifier that the server must report
+    """
+
+    token: str = field(repr=False)
+    machine_identifier: str
+
+
+def read_server_settings(preferences_file: Path) -> ServerSettings:
+    """Read the token and the machine identifier from Preferences.xml.
+
+    Args:
+        preferences_file: The file Preferences.xml of the test server
+
+    Returns:
+        The settings
+
+    Raises:
+        FileNotFoundError: If the file does not exist
+        ValueError: If the file is not XML or lacks the token or the identifier
+    """
+    if not preferences_file.is_file():
+        raise FileNotFoundError(f"Preferences file not found: {preferences_file}")
+    try:
+        attributes = ElementTree.parse(preferences_file).getroot().attrib
+    except ElementTree.ParseError:
+        raise ValueError(f"The preferences file is not valid XML: {preferences_file}") from None
+    token = attributes.get("PlexOnlineToken")
+    machine_identifier = attributes.get("ProcessedMachineIdentifier")
+    if not token or not machine_identifier:
+        raise ValueError(
+            f"{preferences_file} has no PlexOnlineToken or ProcessedMachineIdentifier. "
+            "Sign the test server in to a Plex account first (see Test server in the README)"
+        )
+    return ServerSettings(token, machine_identifier)
+
+################################################################################
+### The scratch server
+################################################################################
+
+class ScratchServer:
+    """The test server plex-test, controlled through Docker and the mounted share.
+
+    Attributes:
+        token: The Plex token of the server, for the log filter (never print it)
+        client: The Plex client, set when the server is ready
+    """
+
+    def __init__(
+        self,
+        server_dir: Path,
+        docker_runner: Optional[Callable[[list[str]], str]] = None,
+        sleep: Callable[[float], None] = time.sleep,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        """Find the files of the test server and read its settings.
+
+        Nothing is stopped, started, or copied here.
+
+        Args:
+            server_dir: The folder of the test server on the share (it holds config/)
+            docker_runner: The function that runs a Docker command (default: run_docker; tests replace it)
+            sleep: The function that waits (tests replace it)
+            clock: The function that gives the time in seconds (tests replace it)
+
+        Raises:
+            FileNotFoundError: If the folder, the preferences file, or the databases folder is missing
+            ValueError: If the preferences file lacks the token or the identifier
+        """
+        self.server_dir = server_dir
+        self.run_docker = docker_runner if docker_runner is not None else run_docker
+        self.sleep = sleep
+        self.clock = clock
+        self.settle_seconds = SETTLE_SECONDS
+        self.start_seconds = START_SECONDS
+        self.poll_seconds = POLL_SECONDS
+        self.client: Optional[PlexClient] = None
+
+        server_folder = server_dir / SERVER_FOLDER
+        self.database_dir = server_folder / DATABASE_FOLDER
+        if not self.database_dir.is_dir():
+            raise FileNotFoundError(f"The databases folder of the test server is not found: {self.database_dir}")
+        self.settings = read_server_settings(server_folder / PREFERENCES_FILE)
+        self.token = self.settings.token
+
+    ############################################################################
+    ### Address
+    ############################################################################
+
+    def find_address(self) -> str:
+        """Build the address of the test server from Docker.
+
+        The host is the host of the Docker context (the NAS). The port is the one
+        that Docker reports for the container. Port 32400 is production and is refused.
+
+        Returns:
+            The address, for example http://<nas-address>:<test-port>
+
+        Raises:
+            PlexServerError: If the host or the port is not found, or the port is production
+        """
+        host_text = self.run_docker(
+            ["context", "inspect", DOCKER_CONTEXT, "--format", "{{.Endpoints.docker.Host}}"]
+        ).strip()
+        host = urlparse(host_text).hostname
+        if not host:
+            raise PlexServerError("The Docker context has no host address")
+        port_lines = self.run_docker(["port", CONTAINER_NAME, CONTAINER_PORT]).strip().splitlines()
+        port_text = port_lines[0].rsplit(":", 1)[-1].strip() if port_lines else ""
+        if not port_text.isdigit():
+            raise PlexServerError(f"Docker does not report a port for {CONTAINER_NAME}")
+        port = int(port_text)
+        if port == PRODUCTION_PORT:
+            raise PlexServerError(f"Port {PRODUCTION_PORT} is the production server. It is never used")
+        return f"http://{host}:{port}"
+
+    ############################################################################
+    ### Waiting
+    ############################################################################
+
+    def wait_until(self, condition: Callable[[], bool], seconds: float, what: str) -> None:
+        """Poll until a condition holds.
+
+        Args:
+            condition: A function that returns True when the wait is over
+            seconds: The longest time to wait
+            what: What is waited for, for the error message
+
+        Raises:
+            PlexServerError: If the condition does not hold in time
+        """
+        deadline = self.clock() + seconds
+        while not condition():
+            if self.clock() >= deadline:
+                raise PlexServerError(f"Waited {seconds:g} seconds for {what}")
+            self.sleep(self.poll_seconds)
+
+    ############################################################################
+    ### Stop, load, start
+    ############################################################################
+
+    def folder_is_clean(self) -> bool:
+        """Say whether the databases folder holds exactly the two database files.
+
+        Returns:
+            True after a clean stop
+        """
+        return {path.name for path in self.database_dir.iterdir()} == set(DATABASE_FILES.values())
+
+    def stop(self) -> None:
+        """Stop the server cleanly and wait until only the two database files are left.
+
+        Raises:
+            PlexServerError: If Docker fails, or other files (such as -wal) remain
+        """
+        self.run_docker(["stop", "-t", str(STOP_TIMEOUT_SECONDS), CONTAINER_NAME])
+        self.wait_until(
+            self.folder_is_clean, self.settle_seconds,
+            f"a clean stop (only the two database files in {self.database_dir})",
+        )
+        logger.info("The scratch server is stopped, and its databases are complete")
+
+    def load_databases(self, sources: dict[str, Path]) -> None:
+        """Replace the databases of the stopped server with the working copies.
+
+        Old -wal and -shm files are removed first. Each copy goes to a temporary
+        name and is renamed when complete. Each size must equal the source size.
+
+        Args:
+            sources: The working copy of each database, by label ("library", "blobs")
+
+        Raises:
+            PlexServerError: If a copied file does not have the size of its source
+        """
+        for name in DATABASE_FILES.values():
+            for suffix in ("-wal", "-shm"):
+                (self.database_dir / (name + suffix)).unlink(missing_ok=True)
+        for label, name in DATABASE_FILES.items():
+            source, dest = sources[label], self.database_dir / name
+            try:
+                copy_file(source, dest)
+            except BaseException:
+                dest.with_name(dest.name + ".part").unlink(missing_ok=True)
+                raise
+            self.wait_until(
+                lambda: dest.stat().st_size == source.stat().st_size, self.settle_seconds,
+                f"{dest.name} to have the size of its source",
+            )
+        logger.info(f"The working copies are in {self.database_dir}")
+
+    def start_and_wait(self) -> None:
+        """Start the server and wait until it answers /identity with its own identifier.
+
+        The address is read after the start, because Docker reports no port for a stopped container.
+        A starting server answers 503 until its start-up maintenance is done. That
+        is not an error. When the server answers, the identifier must be the one in
+        Preferences.xml, or the run stops. Then the client is built.
+
+        Raises:
+            PlexServerError: If the server does not become ready in time, or is another server
+        """
+        # A stopped container publishes no port, so the address is read after the start.
+        # Nothing is sent to the server before the port is checked.
+        self.run_docker(["start", CONTAINER_NAME])
+        url = self.find_address()
+        client = PlexClient(url, self.token)
+
+        def is_ready() -> bool:
+            try:
+                client.get_machine_identifier()
+            except PlexServerError:
+                return False
+            return True
+
+        self.wait_until(is_ready, self.start_seconds, f"{url} to answer /identity")
+        client.check_identity(self.settings.machine_identifier)
+        self.client = client
+
+    ############################################################################
+    ### Finished databases
+    ############################################################################
+
+    def write_finished_databases(self, finished_dir: Path) -> None:
+        """Copy the two database files from the stopped server and check them.
+
+        Call it only after a clean stop. A copy that fails its check is deleted.
+
+        Args:
+            finished_dir: The folder for the finished databases
+
+        Raises:
+            PlexServerError: If the server folder is not clean
+            ValueError: If a copy fails its check
+        """
+        if not self.folder_is_clean():
+            raise PlexServerError("The scratch server is not stopped cleanly, so no finished databases are written")
+        for name in DATABASE_FILES.values():
+            copy_and_check(self.database_dir / name, finished_dir / name, check_database)
+        logger.info(f"The finished databases are in {finished_dir}")
+
+
+def remove_finished_databases(finished_dir: Path) -> None:
+    """Delete the finished databases of an earlier run, so that no old file is mistaken for a new one.
+
+    Args:
+        finished_dir: The folder for the finished databases
+    """
+    for name in DATABASE_FILES.values():
+        (finished_dir / name).unlink(missing_ok=True)

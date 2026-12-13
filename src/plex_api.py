@@ -99,7 +99,21 @@ def add_token_filter(token: Optional[str]) -> None:
 ################################################################################
 
 class PlexServerError(RuntimeError):
-    """The server does not answer, answers with an error, or is the wrong server."""
+    """The server does not answer, answers with an error, or is the wrong server.
+
+    Attributes:
+        status_code: The HTTP status of the answer, or None when there was none
+    """
+
+    def __init__(self, message: str, status_code: Optional[int] = None) -> None:
+        """Keep the message and the HTTP status.
+
+        Args:
+            message: What went wrong
+            status_code: The HTTP status of the answer, or None
+        """
+        super().__init__(message)
+        self.status_code = status_code
 
 
 class PlexClient:
@@ -147,7 +161,10 @@ class PlexClient:
             response.raise_for_status()
         except requests.RequestException as e:
             # The token is only in the header, but remove it from the text anyway.
-            raise PlexServerError(redact_token(f"{method} {path} failed: {e}", self.token)) from None
+            status_code = e.response.status_code if e.response is not None else None
+            raise PlexServerError(
+                redact_token(f"{method} {path} failed: {e}", self.token), status_code
+            ) from None
         return response
 
     def get_machine_identifier(self) -> str:
@@ -186,3 +203,47 @@ class PlexClient:
                 f"Wrong server: it reports the identifier {found_id}, and {expected_id} was expected"
             )
         logger.info(f"Identity check passed: {self.url} is server {found_id}")
+
+    def get_item(self, rating_key: int) -> Optional[dict]:
+        """Read one item (an artist, album, or track) by its Plex row id.
+
+        Args:
+            rating_key: The Plex row id
+
+        Returns:
+            The item as a dict with the keys of the Plex answer ("title", "type", and so on)
+            and the key "librarySectionID", or None if the server has no such item
+
+        Raises:
+            PlexServerError: If the server does not answer, or answers with an error other than 404
+        """
+        try:
+            response = self.request("GET", f"/library/metadata/{rating_key}")
+        except PlexServerError as e:
+            if e.status_code == 404:
+                return None
+            raise
+        try:
+            container = response.json()["MediaContainer"]
+            item = dict(container["Metadata"][0])
+        except (ValueError, KeyError, IndexError, TypeError):
+            raise PlexServerError(f"The answer for item {rating_key} has no item") from None
+        item.setdefault("librarySectionID", container.get("librarySectionID"))
+        return item
+
+    def merge_items(self, survivor: int, others: list[int]) -> None:
+        """Merge items into one. The item in the path survives (tested on a test server).
+
+        The albums and tracks of the other items move to the survivor, and the
+        other items are deleted. Only artists of one section are tested.
+
+        Args:
+            survivor: The row id of the item that stays
+            others: The row ids of the items that are merged into it
+
+        Raises:
+            PlexServerError: If the server does not answer or answers with an error
+        """
+        ids = ",".join(str(other) for other in others)
+        self.request("PUT", f"/library/metadata/{survivor}/merge?ids={ids}")
+        logger.info(f"Merged items {ids} into item {survivor}")

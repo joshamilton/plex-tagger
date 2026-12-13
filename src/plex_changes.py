@@ -97,7 +97,7 @@ class RunContext:
         sections: The Plex section ids of each selected library
         library_database: The read-only connection to the Plex library database
         catalogs: The read-only connection to the catalog database of each selected library
-        client: The Plex client, or None in a dry run
+        client: The Plex client of the scratch server. It is None in a dry run, and is set when the scratch server is ready
     """
 
     args: argparse.Namespace
@@ -110,7 +110,7 @@ class RunContext:
 
     @classmethod
     def from_arguments(cls, args: argparse.Namespace) -> "RunContext":
-        """Copy the newest databases, open the copies, and build the client.
+        """Copy the newest databases and open the copies. The client is set later.
 
         Args:
             args: The parsed arguments
@@ -144,10 +144,7 @@ class RunContext:
             library_database.close()
             raise
 
-        client = None
-        if not args.dry_run:
-            client = PlexClient(args.server_url, args.plex_token)
-        return cls(args, paths, libraries, sections, library_database, catalogs, client)
+        return cls(args, paths, libraries, sections, library_database, catalogs)
 
     def close(self) -> None:
         """Close the connections to the working copies."""
