@@ -34,3 +34,8 @@ __pycache__/
 
 # Configuration files
 config/plex-test-compose.yaml
+
+# Working notes (never committed)
+docs/open-questions.md
+docs/owner-notes.md
+docs/rules.md

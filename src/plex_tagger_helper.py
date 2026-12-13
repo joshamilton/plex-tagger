@@ -7,7 +7,7 @@
 ### URL: <https://github.com/joshamilton/plex-tagger>
 ### All rights reserved.
 ### Shared functions for the plex-tagger scripts: logging, opening a database,
-### listing tables, and writing CSV values.
+### copying and checking a database, listing tables, and writing CSV values.
 ################################################################################
 
 ################################################################################
@@ -19,7 +19,10 @@ import logging
 import sqlite3
 import sys
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
+
+# Third-party imports
+from tqdm import tqdm
 
 ################################################################################
 ### Constants
@@ -37,6 +40,17 @@ DATABASE_FILES = {
     "library": "com.plexapp.plugins.library.db",
     "blobs": "com.plexapp.plugins.library.blobs.db",
 }
+
+# The default source of each database that plex_tagger.py copies, and the
+# folder for the local copies of the catalogs.
+DEFAULT_PLEX_LIBRARY_DB = DEFAULT_SOURCE_DIR / DATABASE_FILES["library"]
+DEFAULT_PLEX_BLOBS_DB = DEFAULT_SOURCE_DIR / DATABASE_FILES["blobs"]
+DEFAULT_LOSSLESS_CATALOG = Path("/Volumes/TheLibrary/Audio/Lossless/catalog.db")
+DEFAULT_LOSSY_CATALOG = Path("/Volumes/TheLibrary/Audio/Lossy/catalog.db")
+DEFAULT_CATALOG_DIR = Path("data") / "catalogs"
+
+# Size of one block when a file is copied.
+CHUNK_BYTES = 8 * 1024 * 1024
 
 # Number format for CSV files: at most 15 significant digits, so Excel does
 # not read long numbers as text.
@@ -168,6 +182,101 @@ def find_fts_tables(tables: list[dict]) -> tuple[set[str], set[str]]:
         if t["name"] not in virtual and any(t["name"].startswith(v + "_") for v in virtual)
     }
     return virtual, shadow
+
+################################################################################
+### Copy and check functions
+################################################################################
+
+def copy_file(source: Path, dest: Path) -> None:
+    """Copy a file in large chunks, with a progress bar in bytes.
+
+    The copy goes to a temporary name first, so a stopped run never leaves a
+    partial file under the final name.
+
+    Args:
+        source: The file to read
+        dest: The final path of the copy
+    """
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    temporary = dest.with_name(dest.name + ".part")
+    total = source.stat().st_size
+    with source.open("rb") as reader, temporary.open("wb") as writer:
+        with tqdm(total=total, unit="B", unit_scale=True, desc=f"Copying {source.name}") as bar:
+            while chunk := reader.read(CHUNK_BYTES):
+                writer.write(chunk)
+                bar.update(len(chunk))
+    temporary.replace(dest)
+
+
+def check_database(path: Path) -> bool:
+    """Check that a Plex database copy is complete and readable.
+
+    PRAGMA quick_check cannot be used. Plex indexes use a collation (icu_root)
+    and full-text tokenizers that standard SQLite does not have, so SQLite
+    cannot verify them. Instead this check confirms that:
+    1. the file size equals the page count times the page size, so the copy is
+       not cut short, and
+    2. every ordinary table (not virtual) can be read from first row to last.
+
+    Args:
+        path: The database file
+
+    Returns:
+        True if both checks pass
+    """
+    try:
+        connection = open_database(path)
+        try:
+            page_count = connection.execute("PRAGMA page_count").fetchone()[0]
+            page_size = connection.execute("PRAGMA page_size").fetchone()[0]
+            if page_count * page_size != path.stat().st_size:
+                logger.warning(
+                    f"{path.name}: file size {path.stat().st_size} does not match "
+                    f"{page_count} pages of {page_size} bytes"
+                )
+                return False
+            tables = [
+                name
+                for name, sql in connection.execute("SELECT name, sql FROM sqlite_master WHERE type = 'table'")
+                if not (sql and "CREATE VIRTUAL TABLE" in sql.upper())
+            ]
+            for name in tqdm(tables, desc=f"Checking {path.name}"):
+                # Reading every row, with the table's own B-tree, fails on a damaged page.
+                connection.execute(f"SELECT COUNT(*) FROM (SELECT * FROM {quote_identifier(name)})").fetchone()
+        finally:
+            connection.close()
+    except sqlite3.DatabaseError as e:
+        logger.warning(f"Check failed for {path.name}: {e}")
+        return False
+    return True
+
+
+def copy_and_check(source: Path, dest: Path, check: Callable[[Path], bool]) -> None:
+    """Copy one file, replacing the old copy, and check the new copy.
+
+    A copy that fails its check is deleted. There is no fallback to an older
+    copy.
+
+    Args:
+        source: The file to read
+        dest: The final path of the copy
+        check: A function that returns True when a copy is complete and readable
+
+    Raises:
+        FileNotFoundError: If the source file does not exist
+        ValueError: If the copy fails its check
+    """
+    if not source.exists():
+        raise FileNotFoundError(f"Source file not found: {source}")
+    logger.info(f"Copying {source} -> {dest}")
+    copy_file(source, dest)
+    if dest.stat().st_size != source.stat().st_size:
+        # A live file can grow while it is copied, so this is a warning.
+        logger.warning(f"Size differs: source {source.stat().st_size} bytes, copy {dest.stat().st_size} bytes")
+    if not check(dest):
+        dest.unlink(missing_ok=True)
+        raise ValueError(f"The copy {dest} failed its check and was deleted")
+    logger.info(f"Check passed for {dest} ({dest.stat().st_size:,} bytes)")
 
 ################################################################################
 ### CSV functions

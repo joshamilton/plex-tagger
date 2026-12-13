@@ -29,7 +29,7 @@ This document says how the utility can change the metadata of the music librarie
 
 4. Plex must be stopped while the file changes. The local copies hold only the `.db` file. Changes that Plex has not yet merged from its `-wal` file are missing, unless Plex was stopped cleanly before the copy was made. Before the edited file goes back, the old `-wal` and `-shm` files next to it must be removed, so Plex does not apply them to the new file.
 
-5. The utility writes to the database. How the changed file reaches the server (stop Plex, replace the file, remove the old `-wal` and `-shm` files, start Plex) needs its own plan before it is built.
+5. The utility writes the SQL changes to its own copy of the database files, while no server runs, and never to the production files. The owner copies the finished files into production (see section 5).
 
 ## 3. The Plex HTTP API
 
@@ -49,10 +49,32 @@ Source: the reference at https://developer.plex.tv/pms/. Every call needs an adm
 
 7. Playback history: `GET /status/sessions/history` lists entries and `DELETE /status/sessions/history/{historyId}` deletes one. No call clears all entries. No call is documented for `metadata_item_settings` or the play queues.
 
-8. The API changes one item or one filtered set per call. A server that is starting answers with status 503 and a `Retry-After` header.
+8. Tested on a test server (an album in a music library):
+    - `PUT /library/sections/{id}/all?type=9&id=<album>&year.value=<year>&year.locked=1` sets the year. It leaves `originally_available_at` as it was.
+    - The same call with `titleSort.value=<text>&titleSort.locked=1` sets the sort title.
+    - The title of an album: `PUT /library/metadata/{id}?title=<text>` or `?title.value=<text>&title.locked=1` works, and a search finds the new title right after. The `/all` call with `title.value` or `album.title.value` returns 400 for an album.
+    - Not tested: clearing a field with an empty value, a merge, the track artist, and the disc number.
+
+9. The API changes one item or one filtered set per call. A server that is starting answers with status 503 and a `Retry-After` header.
 
 ## 4. What the API cannot do and SQL can
 
 1. Clear the play state in `metadata_item_settings`, `metadata_item_views`, and the play queue tables (no API call found).
 
 2. Change a column for all tracks of a library in one statement, such as emptying `year` and `originally_available_at` (the API may do this with `field.value` empty; not tested).
+
+## 5. How the utility uses both methods in one run
+
+The utility never sends a call to the production server and never writes to the production files. One run does this:
+
+1. The owner stops the production Plex server. The utility copies the databases.
+2. API step: the copies are put into a scratch server (the test server). To do that, stop the server cleanly (`docker stop -t 60`, tested: it leaves only the two `.db` files, no `-wal` and no `-shm`), copy the two database files into its `Databases` folder, and start it. The utility sends the API calls of section 3 to the scratch server, which makes the changes with its own SQLite. Then the scratch server is stopped cleanly, so its databases are complete (tested: the `.db` file holds all the changes).
+3. SQL step: with no server running, the utility writes the changes of section 2 into the finished database files (tested with a standard SQLite on the columns and tables that no trigger lists).
+4. The owner copies the finished files into production, and starts Plex. Any play history that production records between the copy and the copy-back is lost, so Plex stays stopped for the whole run.
+
+Tested (a test server, and a second server with another identity and no claim): the scratch server starts on a fresh copy of the databases swapped into its folder, and its API changes and the SQL changes are in the finished files after a clean stop. A server with another machine identifier opens the finished files without errors, with the same row counts. Claimed to an account and opened in the web app (on an unedited copy of the production databases), such a server showed the libraries, the artists and albums, the Home screen, the users, and played a track as the production server does. The machine identifier is not stored in the databases. While a server starts, `/identity` answers 503 until its startup maintenance is done.
+
+Not tested:
+
+- Production accepts the finished files (the servers above were not production).
+- The owner and permissions of files copied into the production folder. The files there have mode 777 with ACLs, and Plex runs as the package user. Copy over the existing files, and remove the old `-wal` and `-shm` files before Plex starts.

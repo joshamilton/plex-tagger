@@ -10,7 +10,7 @@ All rights reserved.
 
 A command-line utility for managing my Plex music library, plus related scripts used to understand the Plex database structure. This tool helps ensure that Plex's database reflects the audio file tags. The tool was written to reflect my personal idiosyncrasies, so it is probably not suitable for general use.
 
-**Note**: The utility is not yet written. The rules that the utility will enforce are in `docs/rules.md`.
+The utility is `src/plex_tagger.py`. It copies the newest databases itself at the start of each run, and it never touches the production Plex server: it works on the copies and on a scratch server, and I copy the result into production by hand (see Usage). The rules that the utility enforces are described in Rules. (No rules exist yet). Only the skeleton exists so far: the one rule in the registry (duplicate artists) is empty and finds no changes.
 
 Before I can change a Plex database safely, I need to understand the structure of the database and the current state of my library. The repo contains a collection of ancillary scripts for that purpose. My findings are documented in `docs/plex-schema.md`.
 
@@ -34,7 +34,103 @@ mamba activate plex-tagger
 
 ## Usage
 
-Not yet written.
+`src/plex_tagger.py` is one command with no subcommands. It does not touch the production Plex server. It works on copies of the databases and on a scratch Plex server (the test server `plex-test`), and I move the result into production by hand.
+
+Production workflow:
+
+1. I stop Plex on the NAS.
+2. I run `plex_tagger.py`, which performs these steps:
+    1. Copies the newest databases to local working folders. The source of each is a command-line option:
+        - the Plex library database (`--plex-library-db`)
+        - the Plex blobs database (`--plex-blobs-db`)
+        - the `Lossless` music-tagger catalog (`--lossless-catalog`)
+        - the `Lossy` music-tagger catalog (`--lossy-catalog`)
+    2. Compares the working copies against the rules in the registry (`src/rules/__init__.py`), to identify all items requiring changes.
+    3. Applies the changes of the rules that use the Plex API to the scratch server, in order, and stops at the first change that fails. Then stops the scratch server.
+    4. Applies the changes of the rules that use SQL to the database files.
+    5. Writes the report, and the finished databases.
+3. I read the report, and can check the result in the web interface of the scratch server.
+4. I copy the finished databases into production, and restart Plex.
+
+With `--dry-run`, the utility copies the databases, finds the changes, and writes the report. It starts no server and changes no database.
+
+Options:
+
+- `--plex-library-db FILE` - Plex library database to copy (default: `com.plexapp.plugins.library.db` in `/Volumes/PlexMediaServer/AppData/Plex Media Server/Plug-in Support/Databases`).
+- `--plex-blobs-db FILE` - Plex blobs database to copy (default: `com.plexapp.plugins.library.blobs.db` in the same folder).
+- `--lossless-catalog FILE` - Lossless catalog database to copy (default: `/Volumes/TheLibrary/Audio/Lossless/catalog.db`).
+- `--lossy-catalog FILE` - Lossy catalog database to copy (default: `/Volumes/TheLibrary/Audio/Lossy/catalog.db`).
+- `--data-dir DIR` - Working copies of the Plex databases (default: `data/plex_db`).
+- `--catalog-dir DIR` - Working copies of the catalog databases (default: `data/catalogs`).
+- `--library {lossless,lossy,both}` - Libraries the rules work on (default: `both`). The Plex section ids are read from the database.
+- `--server-url URL` - Address of the scratch server, for example `http://<nas-address>:<test-port>` (default: none; required unless `--dry-run`).
+- `--server-id ID` - The machine identifier that the scratch server must report (default: none; required unless `--dry-run`).
+- `--plex-token TOKEN` - The Plex token of the scratch server (default: none; required unless `--dry-run`).
+- `--dry-run` - Copy the databases, write the report, and change nothing (default: changes are applied).
+- `--output-dir DIR` - Folder for the report (default: `results/plex_tagger`).
+- `--log-level LEVEL` - `DEBUG`, `INFO`, `WARNING`, `ERROR`, or `CRITICAL` (default: `INFO`).
+- `--log-file FILE` - Log file, replaced on each run (default: `logs/plex_tagger.log`).
+
+A rule may add options of its own. Run `python src/plex_tagger.py --help` to see them.
+
+A run without `--dry-run` and without `--server-url`, `--server-id`, or `--plex-token` stops with exit 2 before it copies or sends anything.
+
+Identity check:
+
+- Read the identifier of a server with `curl -s http://<nas-address>:<port>/identity`. It is the value `machineIdentifier`. The server answers without a token.
+- Before the first change, the utility asks the server for `/identity`, without sending the token, and compares the `machineIdentifier` with `--server-id`. If they differ, or the server does not answer, the run stops with exit 1 and nothing is changed. This keeps a change from going to the production server by mistake. The identifier of a test server is new for each test server that is set up, so read it again after a new setup.
+
+The token:
+
+- The token is sent only in the header `X-Plex-Token`. It is never written to the log or the report.
+- On the command line it is visible in the process list and in the shell history. Keep it in a variable of the terminal (see "Test server", step 6), give it as `--plex-token "$PLEX_TEST_TOKEN"`, and never print it.
+
+Report: `plex_tagger_changes.csv` in `--output-dir`, with one row for each change of every rule. The header row is written even when there are no changes. The columns are:
+
+- `rule`, `library` (`lossless` or `lossy`), `item_type` (`artist`, `album`, `track`, or `play_state`), and `item_id` (the Plex row id, as text; empty for a batch).
+- `count` - the number of items the change covers.
+- `where`, `field`, `old_value`, and `new_value` - what is changed, and from what to what.
+- `method` - `api` or `sql`.
+- `status` - `planned` (a dry run, or a change that was not reached), `applied`, `skipped`, or `failed`. The `message` column holds the reason for `skipped` or `failed`.
+
+Exit codes:
+
+- 0 - success.
+- 1 - unexpected error, a change that failed, a rule that needs SQL in a run that applies changes (not supported yet), or a server that does not answer or fails the identity check.
+- 2 - invalid command-line arguments, including a missing server option.
+- 3 - a file is missing or cannot be read or written (for example the NAS is not mounted).
+- 4 - invalid data, including a database copy that fails its check.
+
+Dry run. It copies the databases, which takes a few minutes, and changes nothing:
+
+```bash
+mamba activate plex-tagger
+python src/plex_tagger.py --dry-run
+```
+
+Run, applying changes. The scratch server (the test server, see "Test server") must be running, and its identifier and token are given with the options below. The databases are copied from the default sources, which are the production files:
+
+```bash
+python src/plex_tagger.py \
+  --server-url http://<nas-address>:<test-port> \
+  --server-id <server-id> \
+  --plex-token "$PLEX_TEST_TOKEN"
+```
+
+## Rules
+
+The utility goes through the rules in `src/rules/__init__.py`, in order. Each rule that is implemented is described here: what the rule enforces, what the utility changes, the method (API or SQL), and the options the rule adds.
+
+No rule is implemented yet. The registry holds one empty rule, `duplicate-artists`, which finds no changes.
+
+## Testing
+
+The tests use temporary SQLite files and a local HTTP stub. They never use the NAS or a Plex server.
+
+```bash
+mamba activate plex-tagger
+pytest
+```
 
 ## Supporting Scripts
 
@@ -123,12 +219,10 @@ The `blobs` database holds the same table definitions as the library database, b
 
 #### 01_copy_databases.py
 
-Copies the `.db` file of each database. Replaces the existing copy with the latest version from the NAS.
+Copies the `.db` file of each database. Always copies the latest files and replaces the existing copies.
 
 - `--source-dir` - Folder with the Plex databases (default: the NAS path above).
 - `--dest-dir` - Folder for the copies (default: `data/plex_db`).
-- `--use-backup` - Copy the nightly backup of this date (`YYYY-MM-DD`) instead of the live file (default: copy the live file).
-- `--overwrite` - Replace copies that already exist, even if the NAS file is not newer (default: replace a copy only if the NAS file is newer).
 
 #### 02_export_structure.py
 
@@ -373,14 +467,23 @@ plex-tagger/
 |   `-- plex-test-compose.yaml    (your copy of the template; do not commit)
 |-- docs/
 |   |-- plex-schema.md
-|   |-- rules.md
+|   |-- plex-access.md
+|-- pytest.ini
 |-- src/
+|   |-- plex_tagger.py
 |   |-- plex_tagger_helper.py
+|   |-- plex_data.py
+|   |-- plex_api.py
+|   |-- plex_changes.py
+|   |-- rules/
+|   |   |-- __init__.py
+|   |   `-- duplicate_artists.py
 |   |-- 01_copy_databases.py
 |   |-- 02_export_structure.py
 |   |-- 03_export_tables.py
 |   |-- 04_run_query.py
 |   `-- sql/
+|-- tests/
 |-- data/       (local copies of the databases; ignored by git)
 |-- results/    (outputs; ignored by git)
 `-- logs/       (ignored by git)
@@ -388,5 +491,14 @@ plex-tagger/
 
 - `config/` - the conda environment (`plex-tagger.yml`) and the compose template of the test server (`plex-test-compose-template.yaml`) and your filled-in copy of it (`plex-test-compose.yaml`, not committed; see Test server).
 - `docs/` - how the Plex databases are built (`plex-schema.md`) and the ways to change them (`plex-access.md`)
-- `src/` - the study scripts, numbered in the order they run, and `plex_tagger_helper.py` with the functions they share. The utility will be added here.
+- `src/` - the utility and the study scripts.
+    - `plex_tagger.py` - the utility: the command line, the run, and the loop over the rules.
+    - `plex_tagger_helper.py` - functions shared by the utility and the study scripts: logging, opening and copying a database, and CSV values.
+    - `plex_data.py` - the copy of the newest databases, read-only access to the copies, the library section ids, and the paths that link a Plex track to its catalog row.
+    - `plex_api.py` - the Plex API client, the identity check of the server, and the removal of the token from the log.
+    - `plex_changes.py` - the record of a change, the context of a run, and the report.
+    - `rules/` - one module for each rule (`duplicate_artists.py` is empty so far), and the registry (`__init__.py`) that lists the rules in the order they run.
+    - `01_copy_databases.py` to `04_run_query.py` - the study scripts, numbered in the order they run. They read the Plex databases to study them. The utility does not use them.
 - `src/sql/` - the numbered SQL queries behind the findings.
+- `tests/` and `pytest.ini` - the tests of the utility (see Testing).
+- `results/plex_tagger/` - the report of the utility, `plex_tagger_changes.csv`. The log is `logs/plex_tagger.log`, and the working copies of the databases are `data/plex_db/` and `data/catalogs/`.
