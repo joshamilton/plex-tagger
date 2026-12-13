@@ -1,0 +1,34 @@
+# Plex test server on the NAS (see the README, Test server). In the template, every placeholder in angle brackets is replaced by your own value, the whole placeholder including the brackets.
+# Do not commit your values, and do not put a claim token in this file.
+# The paths are paths on the NAS, because a relative path would be read on the Mac.
+name: plex-test
+services:
+  plex-test:
+    # Plex version. Use the version of the production server.
+    image: plexinc/pms-docker:<plex-version>
+    # Plex uses the host name as the name of the server.
+    container_name: plex-test
+    hostname: plex-test
+    # After a restart of the NAS, the test server stays off.
+    restart: "no"
+    mem_limit: 1g
+    ports:
+      # The port on the NAS that leads to port 32400 in the container. Use a port that is free on the NAS.
+      - "<test-port>:32400/tcp"
+    environment:
+      TZ: <time-zone>
+      # The NAS user that runs Plex.
+      PLEX_UID: "<uid>"
+      PLEX_GID: "<gid>"
+      # The claim token. It is read only on the first start, from the shell that starts the container.
+      PLEX_CLAIM: ${PLEX_CLAIM:-}
+      # The address that Plex tells its clients.
+      ADVERTISE_IP: http://<nas-address>:<test-port>/
+    volumes:
+      # Writable: the databases, settings, and identity of the test server, and scratch space.
+      - /volume1/docker/plex-test/config:/config
+      - /volume1/docker/plex-test/transcode:/transcode
+      # Read-only: one line for each music folder, mounted at the same path as on the NAS,
+      # because the database stores these paths.
+      - <music-folder-1>:<music-folder-1>:ro
+      - <music-folder-2>:<music-folder-2>:ro

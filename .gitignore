@@ -31,3 +31,6 @@ __pycache__/
 .Python
 .env
 .venv
+
+# Configuration files
+config/plex-test-compose.yaml
