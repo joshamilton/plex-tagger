@@ -6,12 +6,13 @@
 ### URL: <https://www.linkedin.com/in/joshamilton/>
 ### URL: <https://github.com/joshamilton/plex-tagger>
 ### All rights reserved.
-### Make the metadata of the Plex music libraries match the tags of the files.
-### Each run copies the newest databases and goes through all the rules in
-### rules/__init__.py. Unless --dry-run is given, it puts the copies into the
-### scratch server (the test server), applies the changes through the Plex API,
-### stops the server, and writes the finished databases. The changes are written
-### to a report. It never touches the production server.
+### Make the metadata of one Plex music library match the tags of the files.
+### Each run works on the library folder given with --dir. It copies the newest
+### databases and works out the changes (rebuild_library.py). Unless --dry-run is
+### given, it puts the copies into the test server, rebuilds the library there
+### through the Plex API and SQL on the stopped server, stops the server, and
+### writes the finished databases. The report, the log, and the finished
+### databases go to the library folder. It never touches the production server.
 ################################################################################
 
 ################################################################################
@@ -23,34 +24,30 @@ import argparse
 import logging
 import sys
 from pathlib import Path
-from types import ModuleType
-
-# Third-party imports
-from tqdm import tqdm
 
 # Local imports
-from plex_api import PlexServerError, add_token_filter, redact_token
-from plex_changes import REPORT_FILE_NAME, Change, RunContext, write_report
+import rebuild_library
+from plex_api import PlexServerError, add_token_filter
+from plex_changes import REPORT_FILE_NAME, RunContext, write_report
 from plex_tagger_helper import (
+    CATALOG_FILE_NAME,
     DATABASE_FILES,
     DEFAULT_CATALOG_DIR,
     DEFAULT_DATA_DIR,
-    DEFAULT_LOSSLESS_CATALOG,
-    DEFAULT_LOSSY_CATALOG,
     DEFAULT_PLEX_BLOBS_DB,
     DEFAULT_PLEX_LIBRARY_DB,
     LOG_LEVELS,
+    check_step_count,
     setup_logging,
+    start_steps,
 )
-from rules import RULES
 from scratch_server import DEFAULT_TEST_SERVER_DIR, ScratchServer, remove_finished_databases
 
 ################################################################################
 ### Constants
 ################################################################################
 
-DEFAULT_OUTPUT_DIR = Path("results") / "plex_tagger"
-FINISHED_FOLDER_NAME = "finished"
+LOG_FILE_NAME = f"{Path(__file__).stem}.log"
 
 logger = logging.getLogger(__name__)
 
@@ -61,31 +58,46 @@ logger = logging.getLogger(__name__)
 def parse_arguments() -> argparse.Namespace:
     """Parse command-line arguments.
 
-    The rules may add options of their own. argparse exits with status 2 when
-    the arguments are invalid.
+    argparse exits with status 2 when the arguments are invalid.
 
     Returns:
         Parsed arguments namespace.
     """
     parser = argparse.ArgumentParser(
         description=(
-            "Make the metadata of the Plex music libraries match the tags of the files. "
-            "Each run copies the newest databases and goes through all the rules in order. "
-            "It puts the copies into the scratch server (the test server), applies the changes "
-            "through the Plex API, stops the server, and writes the finished databases. "
-            "With --dry-run no server is started. The changes are written to a report. The rules are: "
-            + "; ".join(f"{module.NAME} ({module.HELP})" for module in RULES)
+            "Make the metadata of one Plex music library match the tags of the files. "
+            "Each run works on one library folder (--dir). It copies the newest databases and the catalog "
+            "of the folder. It puts the copies into the test server, "
+            "empties and scans the music library there, writes the tags of the catalog and empties every "
+            "other tag through the Plex API, deletes the play state of the music and the rows without an item "
+            "and separates album rows with SQL on the stopped server, stops it, and writes the finished "
+            "databases. With --dry-run no server is started. The changes are written to a report. "
+            "The report, the log, and the finished databases go to the library folder."
         ),
         epilog="For more information, see README.md",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
 
-    sources = parser.add_argument_group("databases")
+    sources = parser.add_argument_group("library and databases")
+    sources.add_argument(
+        "--dir",
+        type=Path,
+        required=True,
+        metavar="DIR",
+        help=f"Folder of the library, for example /music/Lossless. It holds the catalog ({CATALOG_FILE_NAME}), and "
+        "it is the default folder of the report, the finished databases, and the log (required)",
+    )
+    sources.add_argument(
+        "--library",
+        type=str,
+        required=True,
+        choices=["lossless", "lossy"],
+        metavar="LIBRARY",
+        help="Library to work on: lossless or lossy (required)",
+    )
     for option, default, description in (
         ("--plex-library-db", DEFAULT_PLEX_LIBRARY_DB, "Plex library database to copy"),
         ("--plex-blobs-db", DEFAULT_PLEX_BLOBS_DB, "Plex blobs database to copy"),
-        ("--lossless-catalog", DEFAULT_LOSSLESS_CATALOG, "Lossless catalog database to copy"),
-        ("--lossy-catalog", DEFAULT_LOSSY_CATALOG, "Lossy catalog database to copy"),
     ):
         sources.add_argument(
             option, type=Path, default=default, metavar="FILE", help=f"{description} (default: {default})"
@@ -102,15 +114,7 @@ def parse_arguments() -> argparse.Namespace:
         type=Path,
         default=DEFAULT_CATALOG_DIR,
         metavar="DIR",
-        help=f"Folder for the working copies of the catalog databases (default: {DEFAULT_CATALOG_DIR})",
-    )
-    sources.add_argument(
-        "--library",
-        type=str,
-        choices=["lossless", "lossy", "both"],
-        default="both",
-        metavar="LIBRARY",
-        help="Libraries the rules work on: lossless, lossy, or both (default: both)",
+        help=f"Folder for the working copy of the catalog database (default: {DEFAULT_CATALOG_DIR})",
     )
 
     server = parser.add_argument_group("Scratch Plex server (not used with --dry-run)")
@@ -123,19 +127,37 @@ def parse_arguments() -> argparse.Namespace:
         f"(default: {DEFAULT_TEST_SERVER_DIR})",
     )
 
+    tests = parser.add_argument_group("Test on real files (test server only)")
+    tests.add_argument(
+        "--test-set",
+        type=Path,
+        default=None,
+        metavar="FILE",
+        help="YAML file of a set of folders (name, library, folders). The run works on a test library "
+        "that is made from these folders on the test server, and the library is deleted at the end. "
+        "No finished databases are written, unless --keep-test-library is given "
+        "(default: the run works on the real library)",
+    )
+    tests.add_argument(
+        "--keep-test-library",
+        action="store_true",
+        help="Leave the test library on the test server, to look at it in the web app, and write the finished "
+        "databases, which then hold the test library. Never copy them to production. "
+        "The next run loads fresh copies of the databases and discards it",
+    )
+
     parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Copy the newest databases, read them, and write the report; start no server and change "
-        "nothing (default: apply the changes on the scratch server)",
+        "nothing (default: apply the changes on the test server)",
     )
     parser.add_argument(
         "--output-dir",
         type=Path,
-        default=DEFAULT_OUTPUT_DIR,
+        default=None,
         metavar="DIR",
-        help=f"Folder for the report, and for the finished databases in its folder {FINISHED_FOLDER_NAME} "
-        f"(default: {DEFAULT_OUTPUT_DIR})",
+        help="Folder for the report and the finished databases, with no subfolder (default: the folder of --dir)",
     )
     parser.add_argument(
         "--log-level",
@@ -148,116 +170,72 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument(
         "--log-file",
         type=Path,
-        default=Path("logs") / f"{Path(__file__).stem}.log",
+        default=None,
         metavar="FILE",
-        help="Path to log file (default: logs/plex_tagger.log)",
+        help=f"Path to log file (default: {LOG_FILE_NAME} in the folder of --dir)",
     )
 
-    # Each rule adds its own options. Their names begin with the topic of the rule.
-    for module in RULES:
-        module.add_arguments(parser)
-    return parser.parse_args()
-
-################################################################################
-### Check before the run
-################################################################################
-
-def check_rule_methods(rules: list[ModuleType], dry_run: bool) -> None:
-    """Stop with exit 1 when a run that applies changes holds a rule that needs SQL.
-
-    Args:
-        rules: The rule modules
-        dry_run: True when nothing is applied
-    """
-    if dry_run:
-        return
-    for module in rules:
-        if module.METHOD != "api":
-            logger.error(
-                f"{module.NAME}: the method is {module.METHOD}. SQL changes are not supported yet, "
-                "so this rule cannot run without --dry-run"
-            )
-            sys.exit(1)
+    folders = parser.add_argument_group("Folders that the scan skips")
+    folders.add_argument(
+        "--extra-folders-file",
+        type=Path,
+        default=rebuild_library.DEFAULT_EXTRA_FOLDERS_FILE,
+        metavar="FILE",
+        help="YAML file with the folders that the scan skips because their names start with a dot. Each is "
+        f"added as a further folder of its library (default: {rebuild_library.DEFAULT_EXTRA_FOLDERS_FILE})",
+    )
+    args = parser.parse_args()
+    # These defaults follow --dir, so they are known only after the parse.
+    if args.output_dir is None:
+        args.output_dir = args.dir
+    if args.log_file is None:
+        args.log_file = args.dir / LOG_FILE_NAME
+    return args
 
 ################################################################################
 ### Run functions
 ################################################################################
 
-def run_changes(module: ModuleType, changes: list[Change], context: RunContext) -> bool:
-    """Apply the changes of one rule, in order, and stop at the first failure.
+def run_rebuild(context: RunContext, report_path: Path) -> bool:
+    """Work out the changes, apply them unless this is a dry run, and write the report.
 
-    The status of each change is set. The changes after a failed one stay planned.
-
-    Args:
-        module: The rule module
-        changes: The changes found by the rule
-        context: The context of the run
-
-    Returns:
-        True if every change was applied
-    """
-    token = context.client.token if context.client is not None else None
-    for change in tqdm(changes, desc=f"Applying {module.NAME}", disable=not changes):
-        try:
-            module.apply_change(change, context)
-        except Exception as e:
-            # Any error stops the run. The monthly script reads the exit code.
-            change.status = "failed"
-            change.message = redact_token(str(e) or type(e).__name__, token)
-            logger.error(f"{module.NAME}: change failed at {change.where} ({change.field}): {change.message}")
-            return False
-        change.status = "applied"
-        logger.info(f"{module.NAME}: applied {change.field} at {change.where} ({change.count} item(s))")
-    return True
-
-
-def run_rules(context: RunContext, rules: list[ModuleType], report_path: Path) -> bool:
-    """Go through all the rules in order, and write the report.
-
-    The report is written even when a change fails or an error stops the run.
+    apply_changes updates the rows of the list that find_changes made and adds rows of its
+    own to it. The report is written even when a step fails or an error stops the run.
 
     Args:
         context: The context of the run
-        rules: The rule modules, in order
         report_path: The CSV file for the report
 
     Returns:
-        True if every change was applied (or it was a dry run)
+        True if no step failed (or it was a dry run)
     """
-    report: list[Change] = []
     try:
-        for module in rules:
-            changes = module.find_changes(context)
-            report.extend(changes)
-            logger.info(f"{module.NAME}: {len(changes)} change(s), method {module.METHOD}")
-            if context.args.dry_run:
-                continue
-            if not run_changes(module, changes, context):
-                logger.error(f"{module.NAME}: stopped at the first failed change; later rules did not run")
-                return False
-        return True
+        changes = rebuild_library.find_changes(context)
+        context.report = changes
+        logger.info(f"{len(changes)} row(s) of the report are planned")
+        if context.args.dry_run:
+            return True
+        return rebuild_library.apply_changes(context, changes)
     finally:
-        write_report(report, report_path)
+        write_report(context.report, report_path)
 
-def run_on_scratch_server(
-    context: RunContext, scratch: ScratchServer, rules: list[ModuleType], report_path: Path, finished_dir: Path
-) -> bool:
-    """Run the rules on the scratch server, and write the finished databases.
+def run_on_scratch_server(context: RunContext, scratch: ScratchServer, report_path: Path, finished_dir: Path) -> bool:
+    """Run the rebuild on the test server, and write the finished databases.
 
-    The steps: stop the server, put the working copies into it, start it, apply
-    the changes of the rules, stop it cleanly, and copy its databases to the
-    finished folder. After a failed change or an error the server is stopped and
-    no finished databases are written.
+    The steps: stop the server, put the working copies into it, start it, rebuild the
+    library, stop it cleanly, copy its databases to the finished folder, and check the
+    finished databases. After a failed step or an error the server is stopped and no
+    finished databases are written. A run on a test library (--test-set) writes them only
+    with --keep-test-library.
 
     Args:
         context: The context of the run
-        scratch: The scratch server
-        rules: The rule modules, in order
+        scratch: The test server
         report_path: The CSV file for the report
-        finished_dir: The folder for the finished databases
+        finished_dir: The folder for the finished databases (the library folder)
 
     Returns:
-        True if every change was applied and the finished databases are written
+        True if no step failed and the finished databases are written
     """
     remove_finished_databases(finished_dir)
     scratch.stop()
@@ -265,17 +243,23 @@ def run_on_scratch_server(
         scratch.load_databases({label: context.paths[label] for label in DATABASE_FILES})
         scratch.start_and_wait()
         context.client = scratch.client
-        succeeded = run_rules(context, rules, report_path)
+        context.scratch = scratch
+        succeeded = run_rebuild(context, report_path)
     except BaseException:
         # Leave no server running on a half-finished run. Keep the first error.
         try:
             scratch.stop()
         except Exception as e:
-            logger.error(f"The scratch server could not be stopped: {e}")
+            logger.error(f"The test server could not be stopped: {e}")
         raise
     scratch.stop()
-    if succeeded:
+    if succeeded and (context.args.test_set is None or context.args.keep_test_library):
         scratch.write_finished_databases(finished_dir)
+        changes = rebuild_library.check_finished(context, finished_dir)
+        if any(change.status == "failed" for change in changes):
+            logger.error("The finished databases failed a check")
+            succeeded = False
+        write_report(context.report, report_path)
     return succeeded
 
 ################################################################################
@@ -283,29 +267,30 @@ def run_on_scratch_server(
 ################################################################################
 
 def main() -> None:
-    """Run the utility: parse arguments, copy the databases, run the rules, write the report."""
+    """Run the utility: parse arguments, copy the databases, rebuild the library, write the report."""
     args = parse_arguments()
     setup_logging(args.log_level, args.log_file)
     context = None
     try:
-        check_rule_methods(RULES, args.dry_run)
-        logger.info(f"Run started ({'dry run' if args.dry_run else 'changes are applied on the scratch server'})")
+        logger.info(f"Run started ({'dry run' if args.dry_run else 'changes are applied on the test server'})")
         scratch = None
         if not args.dry_run:
             # Read the settings first, so that a missing folder stops the run before any copy.
             scratch = ScratchServer(args.test_server_dir)
             # The token is known only now. The log never holds it.
             add_token_filter(scratch.token)
+        # Every bar is one numbered step of N. N is known before the run starts.
+        start_steps(rebuild_library.count_steps(args))
         context = RunContext.from_arguments(args)
         report_path = args.output_dir / REPORT_FILE_NAME
         if scratch is None:
-            succeeded = run_rules(context, RULES, report_path)
+            succeeded = run_rebuild(context, report_path)
         else:
-            succeeded = run_on_scratch_server(
-                context, scratch, RULES, report_path, args.output_dir / FINISHED_FOLDER_NAME
-            )
+            succeeded = run_on_scratch_server(context, scratch, report_path, args.output_dir)
         if not succeeded:
             sys.exit(1)
+        # A run that fails stops early, so only a finished run must show every step.
+        check_step_count()
         logger.info("Run completed successfully")
     except FileNotFoundError as e:
         logger.error(f"File not found: {e}")

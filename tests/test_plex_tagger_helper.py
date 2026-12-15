@@ -23,6 +23,21 @@ def test_copy_file_copies_the_content_and_leaves_no_partial_file(tmp_path):
     assert not list(dest.parent.glob("*.part"))
 
 
+def test_a_copy_that_stops_leaves_no_partial_file_and_keeps_the_old_copy(tmp_path):
+    source = tmp_path / "source.bin"
+    source.write_bytes(b"abc" * 1000)
+    dest = tmp_path / "copy.bin"
+    dest.write_bytes(b"old")
+
+    def stop(size):
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        copy_file(source, dest, progress=stop)
+    assert dest.read_bytes() == b"old"
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["copy.bin", "source.bin"]
+
+
 def test_copy_file_replaces_an_existing_copy(tmp_path):
     source = tmp_path / "source.bin"
     dest = tmp_path / "copy.bin"

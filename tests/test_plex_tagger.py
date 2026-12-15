@@ -9,7 +9,6 @@
 import csv
 import sys
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
@@ -24,54 +23,119 @@ def read_report(tree) -> list[dict]:
         return list(csv.DictReader(handle))
 
 
-def make_rule(changes=None, fail_at=None, error_text="the change failed", name="test-rule", method="api"):
-    """Build a stand-in rule module. Change number `fail_at` (from 0) raises an error."""
-    applied = []
+def make_changes(count=0, status="planned"):
+    """Rows of the report, as find_changes makes them."""
+    return [Change(f"row_{i}", 1, "api", status) for i in range(count)]
 
-    def find_changes(context):
-        return [
-            Change(name, "lossless", "album", str(i), 1, f"place {i}", "year", "1970", "1999", method)
-            for i in range(changes or 0)
-        ]
 
-    def apply_change(change, context):
-        if fail_at is not None and int(change.item_id) == fail_at:
-            raise RuntimeError(error_text)
-        applied.append(change.item_id)
+class FakeRebuild:
+    """Stands in for the functions of rebuild_library: find_changes, apply_changes, and check_finished.
 
-    return SimpleNamespace(
-        NAME=name, HELP="a test rule", METHOD=method, add_arguments=lambda parser: None,
-        find_changes=find_changes, apply_change=apply_change, applied=applied,
-    )
+    Attributes:
+        changes: The number of rows that find_changes makes
+        outcome: What apply_changes returns
+        found: The number of times that find_changes ran
+        applied: The number of times that apply_changes ran
+    """
+
+    def __init__(self, changes=0, outcome=True):
+        self.changes = changes
+        self.outcome = outcome
+        self.found = 0
+        self.applied = 0
+        self.finished = []
+
+    def find_changes(self, context):
+        self.found += 1
+        return make_changes(self.changes)
+
+    def apply_changes(self, context, changes):
+        self.applied += 1
+        for change in changes:
+            change.status = "applied"
+        return self.outcome
+
+    def check_finished(self, context, finished_dir):
+        self.finished.append(sorted(path.name for path in finished_dir.iterdir()))
+        return []
+
+
+def use_rebuild(monkeypatch, **options) -> FakeRebuild:
+    """Replace the functions of rebuild_library that the run calls."""
+    fake = FakeRebuild(**options)
+    for name in ("find_changes", "apply_changes", "check_finished"):
+        monkeypatch.setattr(plex_tagger.rebuild_library, name, getattr(fake, name))
+    return fake
+
+
+@pytest.fixture(autouse=True)
+def use_a_simple_rebuild(monkeypatch):
+    """Run these tests with a rebuild that has no changes, so that they test the utility and not the rebuild.
+
+    A test that needs other rows sets them itself.
+    """
+    return use_rebuild(monkeypatch)
 
 ################################################################################
 ### Arguments
 ################################################################################
 
+LIBRARY_OPTIONS = ["--dir", "/music/Lossless", "--library", "lossless"]
+
+
 def test_defaults(monkeypatch):
-    monkeypatch.setattr(sys, "argv", ["plex_tagger.py", "--dry-run"])
+    monkeypatch.setattr(sys, "argv", ["plex_tagger.py", "--dry-run"] + LIBRARY_OPTIONS)
     args = plex_tagger.parse_arguments()
     assert str(args.plex_library_db).endswith("Plug-in Support/Databases/com.plexapp.plugins.library.db")
     assert str(args.plex_blobs_db).endswith("Plug-in Support/Databases/com.plexapp.plugins.library.blobs.db")
-    assert str(args.lossless_catalog) == "/Volumes/TheLibrary/Audio/Lossless/catalog.db"
-    assert str(args.lossy_catalog) == "/Volumes/TheLibrary/Audio/Lossy/catalog.db"
     assert str(args.data_dir) == "data/plex_db"
     assert str(args.catalog_dir) == "data/catalogs"
-    assert args.library == "both"
+    assert args.library == "lossless"
     assert str(args.test_server_dir) == "/Volumes/docker/plex-test"
     assert args.dry_run is True
-    assert str(args.output_dir) == "results/plex_tagger"
+    assert str(args.extra_folders_file) == "config/extra-library-folders.yml"
     assert args.log_level == "INFO"
-    assert str(args.log_file) == "logs/plex_tagger.log"
+
+
+def test_dir_sets_the_output_folder_and_the_log_file(monkeypatch):
+    monkeypatch.setattr(sys, "argv", ["plex_tagger.py", "--dry-run", "--dir", "/music/Lossy", "--library", "lossy"])
+    args = plex_tagger.parse_arguments()
+    assert str(args.dir) == "/music/Lossy"
+    assert str(args.output_dir) == "/music/Lossy"
+    assert str(args.log_file) == "/music/Lossy/plex_tagger.log"
+
+
+def test_the_output_folder_and_the_log_file_can_be_set_apart_from_dir(monkeypatch):
+    monkeypatch.setattr(
+        sys, "argv", ["plex_tagger.py", "--dry-run"] + LIBRARY_OPTIONS + ["--output-dir", "out", "--log-file", "x.log"]
+    )
+    args = plex_tagger.parse_arguments()
+    assert (str(args.output_dir), str(args.log_file)) == ("out", "x.log")
+
+
+def test_the_options_of_the_two_catalogs_are_gone(monkeypatch):
+    for option in ("--lossless-catalog", "--lossy-catalog"):
+        monkeypatch.setattr(sys, "argv", ["plex_tagger.py", "--dry-run"] + LIBRARY_OPTIONS + [option, "x.db"])
+        with pytest.raises(SystemExit) as error:
+            plex_tagger.parse_arguments()
+        assert error.value.code == 2
 
 
 def test_changes_are_applied_by_default(monkeypatch):
-    monkeypatch.setattr(sys, "argv", ["plex_tagger.py"])
+    monkeypatch.setattr(sys, "argv", ["plex_tagger.py"] + LIBRARY_OPTIONS)
     assert plex_tagger.parse_arguments().dry_run is False
 
 
-def test_a_wrong_library_is_a_usage_error(run_main, base_arguments):
-    assert run_main(base_arguments + ["--dry-run", "--library", "classical"]) == 2
+@pytest.mark.parametrize("library", ["classical", "both"])
+def test_a_wrong_library_is_a_usage_error(run_main, base_arguments, library):
+    assert run_main(base_arguments + ["--dry-run", "--library", library]) == 2
+
+
+@pytest.mark.parametrize("option", ["--dir", "--library"])
+def test_dir_and_library_are_required(run_main, option):
+    arguments = ["--dry-run"] + LIBRARY_OPTIONS
+    del arguments[arguments.index(option):arguments.index(option) + 2]
+    assert run_main(arguments) == 2
 
 
 def test_help_exits_with_0(run_main, capsys):
@@ -104,11 +168,17 @@ def test_a_dry_run_needs_no_test_server_folder(run_main, base_arguments, source_
     assert read_report(source_tree) == []
 
 
-@pytest.mark.parametrize("option", ["--plex-library-db", "--plex-blobs-db", "--lossless-catalog", "--lossy-catalog"])
+@pytest.mark.parametrize("option", ["--plex-library-db", "--plex-blobs-db"])
 def test_a_missing_source_file_exits_3_and_names_it(run_main, base_arguments, source_tree, option):
     arguments = base_arguments + ["--dry-run", option, str(source_tree["source"] / "nonexistent.db")]
     assert run_main(arguments) == 3
     assert "nonexistent.db" in source_tree["log"].read_text()
+
+
+def test_a_folder_without_a_catalog_exits_3_and_names_the_catalog(run_main, base_arguments, source_tree, tmp_path):
+    assert run_main(base_arguments + ["--dry-run", "--dir", str(tmp_path / "empty")]) == 3
+    assert "catalog.db" in source_tree["log"].read_text()
+    assert not source_tree["data"].exists()
 
 
 def test_a_cut_off_copy_exits_4_and_is_deleted(run_main, base_arguments, source_tree):
@@ -127,10 +197,10 @@ def test_a_library_without_a_section_exits_4(run_main, base_arguments, source_tr
 
 
 def test_an_unexpected_error_exits_1(run_main, base_arguments, monkeypatch):
-    def broken(context, rules, report_path):
+    def broken(context, report_path):
         raise KeyError("something unexpected")
 
-    monkeypatch.setattr(plex_tagger, "run_rules", broken)
+    monkeypatch.setattr(plex_tagger, "run_rebuild", broken)
     assert run_main(base_arguments + ["--dry-run"]) == 1
 
 ################################################################################
@@ -141,47 +211,61 @@ def test_a_dry_run_copies_the_databases_writes_the_report_and_the_log(run_main, 
     assert run_main(base_arguments + ["--dry-run"]) == 0
     assert (source_tree["data"] / "com.plexapp.plugins.library.db").exists()
     assert (source_tree["data"] / "com.plexapp.plugins.library.blobs.db").exists()
-    assert (source_tree["catalog"] / "lossless_catalog.db").exists()
-    assert (source_tree["catalog"] / "lossy_catalog.db").exists()
-    assert (source_tree["output"] / "plex_tagger_changes.csv").read_text().startswith("rule,library,")
+    assert (source_tree["catalog"] / "catalog.db").exists()
+    assert (source_tree["output"] / "plex_tagger_changes.csv").read_text().startswith("item_type,count,method,status,message")
     log = source_tree["log"].read_text()
-    assert "duplicate-artists: 0 group(s) of duplicate artists" in log
+    assert "0 row(s) of the report are planned" in log
     assert "Run completed successfully" in log
 
 
 def test_a_second_run_copies_every_file_again(run_main, base_arguments, source_tree, make_catalog_database):
     assert run_main(base_arguments + ["--dry-run"]) == 0
-    make_catalog_database(source_tree["catalog_source"] / "Lossy" / "catalog.db", tracks=9)
+    make_catalog_database(source_tree["dir"] / "catalog.db", tracks=9)
     assert run_main(base_arguments + ["--dry-run"]) == 0
     import sqlite3
-    connection = sqlite3.connect(source_tree["catalog"] / "lossy_catalog.db")
+    connection = sqlite3.connect(source_tree["catalog"] / "catalog.db")
     assert connection.execute("SELECT COUNT(*) FROM tracks").fetchone()[0] == 9
     connection.close()
-    assert source_tree["log"].read_text().count("Copying") == 4
+    # Each copy writes one line with its two paths (and a line of its numbered step).
+    assert sum(" -> " in line for line in source_tree["log"].read_text().splitlines()) == 3
 
 
-def test_the_library_option_limits_the_libraries_in_the_log(run_main, base_arguments, source_tree):
-    assert run_main(base_arguments + ["--dry-run", "--library", "lossy"]) == 0
+def test_the_library_option_limits_the_run_to_one_library(run_main, base_arguments, source_tree):
+    arguments = base_arguments + ["--dry-run", "--library", "lossy", "--dir", str(source_tree["lossy_dir"])]
+    assert run_main(arguments) == 0
     log = source_tree["log"].read_text()
     assert "The lossy library is Plex section 8" in log
     assert "The lossless library" not in log
 
+
+def test_the_report_the_log_and_the_copies_follow_dir_when_no_other_folder_is_given(run_main, source_tree):
+    folder = source_tree["lossy_dir"]
+    arguments = [
+        "--plex-library-db", str(source_tree["source"] / "com.plexapp.plugins.library.db"),
+        "--plex-blobs-db", str(source_tree["source"] / "com.plexapp.plugins.library.blobs.db"),
+        "--dir", str(folder), "--library", "lossy", "--data-dir", str(source_tree["data"]),
+        "--catalog-dir", str(source_tree["catalog"]), "--dry-run",
+    ]
+    assert run_main(arguments) == 0
+    # The folder holds the catalog, the report, and the log, and nothing else.
+    assert sorted(path.name for path in folder.iterdir()) == ["catalog.db", "plex_tagger.log", "plex_tagger_changes.csv"]
+
 ################################################################################
-### Scratch server
+### test server
 ################################################################################
 
 def test_an_applying_run_stops_loads_starts_stops_and_writes_the_finished_databases(
     run_main, base_arguments, source_tree, scratch_setup
 ):
     assert run_main(base_arguments + scratch_setup.arguments) == 0
-    assert scratch_setup.docker.verbs() == ["stop", "start", "context", "port", "stop"]
+    assert scratch_setup.docker.verbs() == ["stop", "start", "context", "port", "exec", "stop"]
     assert "Identity check passed" in source_tree["log"].read_text()
     assert read_report(source_tree) == []
-    finished = source_tree["output"] / "finished"
-    assert sorted(path.name for path in finished.iterdir()) == [
-        "com.plexapp.plugins.library.blobs.db", "com.plexapp.plugins.library.db",
+    # The finished databases are in the output folder itself, beside the report, with no subfolder.
+    assert sorted(path.name for path in source_tree["output"].iterdir()) == [
+        "com.plexapp.plugins.library.blobs.db", "com.plexapp.plugins.library.db", "plex_tagger_changes.csv",
     ]
-    # The scratch server holds the working copies that the run made.
+    # The test server holds the working copies that the run made.
     for name in ("com.plexapp.plugins.library.db", "com.plexapp.plugins.library.blobs.db"):
         assert (scratch_setup.database_dir / name).read_bytes() == (source_tree["data"] / name).read_bytes()
 
@@ -189,7 +273,7 @@ def test_an_applying_run_stops_loads_starts_stops_and_writes_the_finished_databa
 def test_the_docker_commands_all_name_the_test_container(run_main, base_arguments, scratch_setup):
     assert run_main(base_arguments + scratch_setup.arguments) == 0
     for command in scratch_setup.docker.commands:
-        assert command[0] in ("stop", "start", "port", "context")
+        assert command[0] in ("stop", "start", "port", "context", "exec")
         if command[0] != "context":
             assert "plex-test" in command
 
@@ -212,22 +296,21 @@ def test_a_wrong_server_exits_1_stops_the_server_and_writes_no_finished_database
     assert all("X-Plex-Token" not in headers for _, _, headers in fake_server.requests)
     assert [path for _, path, _ in fake_server.requests] == ["/identity", "/identity"]
     assert scratch_setup.docker.verbs()[-1] == "stop"
-    assert not (source_tree["output"] / "finished").exists()
+    assert not (source_tree["output"] / "com.plexapp.plugins.library.db").exists()
 
 
 def test_a_server_that_does_not_answer_exits_1_and_is_stopped(run_main, base_arguments, source_tree, scratch_setup, fake_server):
     fake_server.unavailable_answers = 10**6
     assert run_main(base_arguments + scratch_setup.arguments) == 1
     assert scratch_setup.docker.verbs()[-1] == "stop"
-    assert not (source_tree["output"] / "finished").exists()
+    assert not (source_tree["output"] / "com.plexapp.plugins.library.db").exists()
 
 
-def test_a_wrong_server_stops_the_run_before_any_rule(run_main, base_arguments, scratch_setup, fake_server, monkeypatch):
-    rule = make_rule(changes=2)
-    monkeypatch.setattr(plex_tagger, "RULES", [rule])
+def test_a_wrong_server_stops_the_run_before_the_rebuild(run_main, base_arguments, scratch_setup, fake_server, monkeypatch):
+    fake = use_rebuild(monkeypatch, changes=2)
     fake_server.machine_identifier = "production-id"
     assert run_main(base_arguments + scratch_setup.arguments) == 1
-    assert rule.applied == []
+    assert fake.found == 0 and fake.applied == 0
 
 
 def test_the_production_port_stops_the_run_before_any_request_and_the_server_is_stopped(
@@ -251,61 +334,125 @@ def test_a_wal_file_after_the_first_stop_stops_the_run_before_the_copy(run_main,
 def test_old_finished_databases_are_removed_at_the_start_of_an_applying_run(
     run_main, base_arguments, source_tree, scratch_setup
 ):
-    finished = source_tree["output"] / "finished"
+    finished = source_tree["output"]
     finished.mkdir(parents=True)
     (finished / "com.plexapp.plugins.library.db").write_bytes(b"old")
     scratch_setup.docker.leave_wal_after_stop = True
     assert run_main(base_arguments + scratch_setup.arguments) == 1
     assert not (finished / "com.plexapp.plugins.library.db").exists()
 
+
+def test_an_applying_run_in_the_library_folder_removes_no_other_file(run_main, source_tree, scratch_setup):
+    folder = source_tree["dir"]
+    music = folder / "Artist" / "Album"
+    music.mkdir(parents=True)
+    (music / "01.flac").write_bytes(b"music")
+    (folder / "standardize.log").write_text("log of music-tagger")
+    (folder / "com.plexapp.plugins.library.db").write_bytes(b"old")
+    (folder / "com.plexapp.plugins.library.db-wal").write_bytes(b"old")
+    arguments = [
+        "--plex-library-db", str(source_tree["source"] / "com.plexapp.plugins.library.db"),
+        "--plex-blobs-db", str(source_tree["source"] / "com.plexapp.plugins.library.blobs.db"),
+        "--dir", str(folder), "--library", "lossless", "--data-dir", str(source_tree["data"]),
+        "--catalog-dir", str(source_tree["catalog"]),
+    ] + scratch_setup.arguments
+    assert run_main(arguments) == 0
+    assert (music / "01.flac").read_bytes() == b"music"
+    assert (folder / "standardize.log").read_text() == "log of music-tagger"
+    assert (folder / "catalog.db").exists()
+    names = sorted(path.name for path in folder.iterdir())
+    assert names == [
+        "Artist", "catalog.db", "com.plexapp.plugins.library.blobs.db", "com.plexapp.plugins.library.db",
+        "plex_tagger.log", "plex_tagger_changes.csv", "standardize.log",
+    ]
+    # The new finished database replaced the old one, and the old -wal file is gone.
+    assert (folder / "com.plexapp.plugins.library.db").read_bytes() != b"old"
+
 ################################################################################
-### Run loop
+### The rebuild
 ################################################################################
 
-def test_every_rule_runs_in_order(run_main, base_arguments, source_tree, monkeypatch):
-    first, second = make_rule(changes=1, name="first"), make_rule(changes=2, name="second")
-    monkeypatch.setattr(plex_tagger, "RULES", [first, second])
+def test_a_dry_run_writes_the_changes_as_planned_and_applies_nothing(run_main, base_arguments, source_tree, monkeypatch):
+    fake = use_rebuild(monkeypatch, changes=2)
     assert run_main(base_arguments + ["--dry-run"]) == 0
-    assert [row["rule"] for row in read_report(source_tree)] == ["first", "second", "second"]
-    assert {row["status"] for row in read_report(source_tree)} == {"planned"}
-    assert first.applied == [] and second.applied == []
+    assert [row["status"] for row in read_report(source_tree)] == ["planned", "planned"]
+    assert fake.found == 1 and fake.applied == 0
 
 
-def test_changes_are_applied_and_marked_applied(run_main, base_arguments, source_tree, scratch_setup, monkeypatch):
-    rule = make_rule(changes=3)
-    monkeypatch.setattr(plex_tagger, "RULES", [rule])
+def test_changes_are_applied_and_the_report_holds_the_result(run_main, base_arguments, source_tree, scratch_setup, monkeypatch):
+    fake = use_rebuild(monkeypatch, changes=3)
     assert run_main(base_arguments + scratch_setup.arguments) == 0
-    assert rule.applied == ["0", "1", "2"]
+    assert fake.applied == 1
     assert [row["status"] for row in read_report(source_tree)] == ["applied"] * 3
 
 
-def test_the_first_failed_change_stops_the_run_and_the_report_is_written(
+def test_a_rebuild_that_fails_stops_the_run_and_the_report_is_written(
     run_main, base_arguments, source_tree, scratch_setup, monkeypatch
 ):
-    failing = make_rule(changes=4, fail_at=1, name="failing")
-    later = make_rule(changes=1, name="later")
-    monkeypatch.setattr(plex_tagger, "RULES", [failing, later])
+    fake = use_rebuild(monkeypatch, changes=2, outcome=False)
     assert run_main(base_arguments + scratch_setup.arguments) == 1
-    rows = read_report(source_tree)
-    assert [row["status"] for row in rows] == ["applied", "failed", "planned", "planned"]
-    assert rows[1]["message"] == "the change failed"
-    assert failing.applied == ["0"]
-    assert later.applied == []
-    # The later rule did not run, so it has no row in the report.
-    assert "later" not in [row["rule"] for row in rows]
-    # The server is stopped, and no finished databases are written.
+    assert len(read_report(source_tree)) == 2
+    # The server is stopped, no finished databases are written, and they are not checked.
     assert scratch_setup.docker.verbs()[-1] == "stop"
-    assert not (source_tree["output"] / "finished").exists()
+    assert not (source_tree["output"] / "com.plexapp.plugins.library.db").exists()
+    assert fake.finished == []
 
 
-def test_a_rule_that_needs_sql_stops_a_run_that_applies_changes(run_main, base_arguments, source_tree, scratch_setup, monkeypatch):
-    monkeypatch.setattr(plex_tagger, "RULES", [make_rule(changes=1, method="sql")])
+def test_an_error_in_the_rebuild_stops_the_run_and_the_report_is_still_written(
+    run_main, base_arguments, source_tree, scratch_setup, monkeypatch
+):
+    use_rebuild(monkeypatch, changes=2)
+
+    def broken(context, changes):
+        context.report.append(Change("rescan_track", 1, "api", "failed", "the scan stopped"))
+        raise RuntimeError("the scan stopped")
+
+    monkeypatch.setattr(plex_tagger.rebuild_library, "apply_changes", broken)
     assert run_main(base_arguments + scratch_setup.arguments) == 1
-    assert "SQL changes are not supported yet" in source_tree["log"].read_text()
-    assert not source_tree["data"].exists()
-    assert scratch_setup.docker.commands == []
-    # In a dry run the same rule is fine.
-    assert run_main(base_arguments + ["--dry-run"]) == 0
+    assert [row["status"] for row in read_report(source_tree)] == ["planned", "planned", "failed"]
+    assert scratch_setup.docker.verbs()[-1] == "stop"
+    assert not (source_tree["output"] / "com.plexapp.plugins.library.db").exists()
+
+
+def test_the_check_of_the_finished_databases_sets_its_row_and_can_fail_the_run(
+    run_main, base_arguments, source_tree, scratch_setup, monkeypatch
+):
+    fake = use_rebuild(monkeypatch)
+    seen = []
+
+    def check_finished(context, finished_dir):
+        seen.append(sorted(path.name for path in finished_dir.iterdir()))
+        row = Change("check_finished", 1, "sql", "failed", "bad")
+        context.report.append(row)
+        return [row]
+
+    monkeypatch.setattr(plex_tagger.rebuild_library, "check_finished", check_finished)
+    assert run_main(base_arguments + scratch_setup.arguments) == 1
+    assert seen == [["com.plexapp.plugins.library.blobs.db", "com.plexapp.plugins.library.db", "plex_tagger_changes.csv"]]
+    assert [row["status"] for row in read_report(source_tree)] == ["failed"]
+
+
+def test_a_run_with_a_test_set_writes_no_finished_databases_and_skips_the_check(
+    run_main, base_arguments, source_tree, scratch_setup, monkeypatch, tmp_path
+):
+    monkeypatch.setattr(plex_tagger.rebuild_library, "check_finished", lambda context, finished_dir: pytest.fail("the check must not run"))
+    test_set = tmp_path / "set.yml"
+    test_set.write_text("name: x\nlibrary: lossless\nfolders: []\n")
+    assert run_main(base_arguments + scratch_setup.arguments + ["--test-set", str(test_set)]) == 0
+    assert not (source_tree["output"] / "com.plexapp.plugins.library.db").exists()
+
+
+def test_a_run_with_a_test_set_and_keep_test_library_writes_and_checks_the_finished_databases(
+    run_main, base_arguments, source_tree, scratch_setup, monkeypatch, tmp_path
+):
+    fake = use_rebuild(monkeypatch)
+    test_set = tmp_path / "set.yml"
+    test_set.write_text("name: x\nlibrary: lossless\nfolders: []\n")
+    assert run_main(base_arguments + scratch_setup.arguments + ["--test-set", str(test_set), "--keep-test-library"]) == 0
+    assert sorted(path.name for path in source_tree["output"].iterdir()) == [
+        "com.plexapp.plugins.library.blobs.db", "com.plexapp.plugins.library.db", "plex_tagger_changes.csv",
+    ]
+    assert fake.finished == [["com.plexapp.plugins.library.blobs.db", "com.plexapp.plugins.library.db", "plex_tagger_changes.csv"]]
 
 ################################################################################
 ### Token
@@ -314,23 +461,27 @@ def test_a_rule_that_needs_sql_stops_a_run_that_applies_changes(run_main, base_a
 def test_the_token_is_not_in_the_log_the_report_or_the_output(
     run_main, base_arguments, source_tree, scratch_setup, monkeypatch, capsys
 ):
-    # The failing rule puts the token in its error message, which is the worst case.
-    rule = make_rule(changes=2, fail_at=0, error_text=f"the server said no to {FAKE_TOKEN}")
-    monkeypatch.setattr(plex_tagger, "RULES", [rule])
+    # The failing step puts the token in its error message, which is the worst case.
+    use_rebuild(monkeypatch, changes=1)
+
+    def broken(context, changes):
+        raise RuntimeError(f"the server said no to {FAKE_TOKEN}")
+
+    monkeypatch.setattr(plex_tagger.rebuild_library, "apply_changes", broken)
     assert run_main(base_arguments + scratch_setup.arguments + ["--log-level", "DEBUG"]) == 1
     output = capsys.readouterr()
     assert FAKE_TOKEN not in source_tree["log"].read_text()
     assert FAKE_TOKEN not in (source_tree["output"] / "plex_tagger_changes.csv").read_text()
     assert FAKE_TOKEN not in output.out
     assert FAKE_TOKEN not in output.err
-    assert "[token removed]" in read_report(source_tree)[0]["message"]
+    assert "[token removed]" in source_tree["log"].read_text()
 
 
 def test_the_token_is_not_in_the_log_after_an_unexpected_error(run_main, base_arguments, source_tree, scratch_setup, monkeypatch, capsys):
-    def broken(context, rules, report_path):
+    def broken(context, report_path):
         raise KeyError(f"unexpected {FAKE_TOKEN}")
 
-    monkeypatch.setattr(plex_tagger, "run_rules", broken)
+    monkeypatch.setattr(plex_tagger, "run_rebuild", broken)
     assert run_main(base_arguments + scratch_setup.arguments) == 1
     output = capsys.readouterr()
     assert "Unexpected error" in source_tree["log"].read_text()

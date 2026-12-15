@@ -57,6 +57,8 @@ Plex shows an Edit dialog for each artist, album, and track. Each field has a lo
 
 The user rating of an item is in `metadata_item_settings.rating`.
 
+The tag types in `tags.tag_type` are: 1 genre, 2 collection, 8 country, 11 label, 300 mood, 301 style, 302 format, 303 subformat, and 305 similar. The API accepts every type on artists, albums, and tracks (tested), and stores each as a `taggings` row, so the Edit dialog does not limit what a row can hold. `studio`, `rating`, `tagline`, `summary`, and `content_rating` are columns of `metadata_items` on every type. The API clears each of them with an empty value, removes a tag by name (`<tag>[].tag.tag-`), and removes the user rating of the account of the token (`/:/rate` with rating -1) (tested). A track does not store the album artist or the album. Plex shows them from the rows above it.
+
 ## 4. Details by topic
 
 ### 4.1 Album dates
@@ -76,6 +78,18 @@ The user rating of an item is in `metadata_item_settings.rating`.
 - The tracks of a duplicate album group can be in the same folder or in more than one folder.
 
 - The `guid` of an album row contains its own row id, so it does not identify duplicates.
+
+- The `guid` of a track row has the form `com.plexapp.agents.none://<album row id>/<disc>/<track number>?lang=<language>`, so it contains the row id of its album. A library that is made again gets new row ids and therefore new guids for all tracks.
+
+- The scan puts a track into the first album row of the same artist and title in which the position of the track is free. The position is the disc number (`-1` for a track without a disc number) and the track number, which are also in the `guid` of the track. A track whose position is taken in every row starts a new row (tested on a test server, with 60 groups of folders that share an artist and an `ALBUM` tag). The year of the folder plays no part.
+
+- The scan reads the position of a track from the columns `absolute_index` (disc) and `index` (track number) of the tracks that are in the row, not from the `guid`. After a disc or track number of a track was changed through the API, the `guid` still holds the old values, and a track of a second folder with the same artist and `ALBUM` tag was placed by the new values (tested: a second copy of an album went into the row of the first copy exactly where the changed positions were free, 5 of 17 tracks). Merging the two rows afterward kept all tracks and the locked values.
+
+- So two folders of one artist with the same `ALBUM` tag and different years are separate rows only if each later folder has only positions that the rows already hold. A folder with tracks that have a disc number and a folder with tracks that have none never collide, and are one row. Whether a scan order can separate a group depends on the positions of its folders (a folder that is scanned first must hold every position of the folders after it). A row that holds two folders has the lower id when the folder with fewer positions was scanned first.
+
+- The order in which a scan reaches the folders of a group is not known in advance. It was not the order of the paths, the order of the folders of the library, or the order of the track counts (each predicted wrongly the rows that a scan mixed, tested on six test libraries of real files). The order "the folder with the fewest positions first" gave every row that a scan mixed, and more rows, so it names the most that a scan can mix.
+
+- A scan sets the track artist (`original_title`) of a FLAC track only when its `ARTIST` differs from its `ALBUMARTIST` (tested on one scan of a library: all of 3,260 such tracks, none of the 235 with equal tags and none of the tracks without `ALBUMARTIST`). For an MP3 track the scan sets it on every track except one whose `ALBUMARTIST` equals its `ARTIST`.
 
 ### 4.3 Track dates
 
@@ -111,6 +125,10 @@ The track artist is `original_title` of the track row. It can be empty or equal 
 
 - `user_thumb_url` holds the poster of an item as a URL such as `metadata://posters/com.plexapp.agents.localmedia_...`. `user_art_url` holds the background.
 
+- Every artist, album, and track row has six picture columns: `user_thumb_url` (poster), `user_art_url` (background), `user_banner_url` (banner), `user_music_url` (theme), `user_clear_logo_url` (clear logo), and `user_square_art_url` (square art). A picture that was chosen or uploaded is a URL such as `upload://posters/<hash>`. A picture that was cleared holds an empty text, and a picture that was never set can hold an empty text or `NULL`.
+
+- The text and number fields that the Plex editor shows (`summary`, `studio`, `tagline`, `content_rating`, `audience_rating`, `rating`) are columns of `metadata_items`. An empty text field holds an empty text or `NULL`, and an empty number field holds `NULL`. The tag fields (mood, style, label, format, subformat, collection, country, and similar) are rows of `taggings` joined to `tags` by the tag type. The text columns `tags_collection` and `tags_country` hold a copy of the names, separated by `|`.
+
 - The images are files on the NAS, not in the database. An album row has a `hash`. Its files are under `Metadata/Albums/<first character of hash>/<rest of hash>.bundle/Contents/`. For an album with a poster, the folders `com.plexapp.agents.localmedia/posters`, `_stored/posters`, and `_combined/posters` each hold the image. For an album without a poster they hold no image.
 
 ### 4.9 Play history
@@ -124,6 +142,13 @@ The track artist is `original_title` of the track row. It can be empty or equal 
 - `devices` has one row per client that connected. Sonos speakers have an identifier that starts with `sonos-` and an empty name.
 
 - `statistics_media`, `statistics_bandwidth`, and `activities` are counters and logs.
+
+- `metadata_item_settings` and `metadata_item_views` point at an item by its `guid` text, not by its row id. The `guid` of an artist row is `com.plexapp.agents.none://<its own row id>?lang=<language>`, of an album row the same with its own row id, and of a track row it contains the row id of its album (section 4.2). A library that is made again gets new row ids and therefore new guids, so the play state of the old rows no longer finds an item (tested by reading a copy of the database; the made-again library itself is not yet tested).
+- The ids of `metadata_items`, `media_items`, `media_parts`, `media_streams`, `tags`, `taggings`, `metadata_item_settings`, and `metadata_item_views` are `AUTOINCREMENT`, and `sqlite_sequence` holds the largest id ever used. A new row never gets the id, and so never the `guid`, of a removed row. The play state of a removed row is therefore left without an item. It is never assigned to another track.
+- Plex does not delete `metadata_item_settings` and `metadata_item_views` rows whose `guid` matches no item. They stay in the database.
+- `metadata_item_views` copies the artist title (`grandparent_title`), the album title (`parent_title`), the track title, the track number (`index`), the disc number (`parent_index`), and the artist `guid` (`grandparent_guid`). A play can be linked to a track by these names when its `guid` no longer matches.
+- `media_items.metadata_item_id` and `taggings.metadata_item_id` point at the row id of an item. `tags` has no `metadata_item_id` for the genre tags of tracks and albums. `play_queue_items.metadata_item_id` points at the row id of an item. The smart playlists (type 15 rows without a library, with a `uri` that has a library section and a filter) point at the section, not at item ids.
+- The blobs database holds one blob for each `media_stream` row of a music file (`linked_type` `media_stream`, `linked_id` the row id of the stream). A rebuilt library has new stream rows, so the old blobs have no stream. What the blobs hold, and whether Plex makes them again, is not tested.
 
 ### 4.10 Recent plays
 

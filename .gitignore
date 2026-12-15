@@ -33,7 +33,9 @@ __pycache__/
 .venv
 
 # Configuration files
+config/extra-library-folders.yml
 config/plex-test-compose.yaml
+config/test-set.yml
 
 # Working notes (never committed)
 docs/open-questions.md

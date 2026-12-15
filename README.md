@@ -8,9 +8,7 @@ All rights reserved.
 
 ## Overview
 
-A command-line utility for managing my Plex music library, plus related scripts used to understand the Plex database structure. This tool helps ensure that Plex's database reflects the audio file tags. The tool was written to reflect my personal idiosyncrasies, so it is probably not suitable for general use.
-
-The utility is `src/plex_tagger.py`. It copies the latest databases at the start of each run, and never touches the production Plex server:. All work happens on the copies and on a scratch server, and I copy the result into production by hand (see Usage). The rules that the utility enforces are described in Rules.
+A command-line utility (`src/plex_tagger.py`) for managing my Plex music library, plus related scripts used to understand the Plex database structure. This tool helps ensure that Plex's database reflects the audio file tags. The tool was written to reflect my personal idiosyncrasies, so it is probably not suitable for general use.
 
 Before I can change a Plex database safely, I need to understand the structure of the database and the current state of my library. The repo contains a collection of ancillary scripts for that purpose. My findings are documented in `docs/plex-schema.md`.
 
@@ -34,51 +32,31 @@ mamba activate plex-tagger
 
 ## Usage
 
+### Options and Flags 
+
 `src/plex_tagger.py` is one command with no subcommands. It does not touch the production Plex server. It works on copies of the databases and on a scratch Plex server (the test server `plex-test`), and I move the result into production by hand.
 
-### Production workflow:
-
-1. I stop Plex on the NAS.
-2. I run `plex_tagger.py`, which performs these steps:
-    1. Copies the latest databases to local working folders. The source of each is a command-line option:
-        - the Plex library database (`--plex-library-db`)
-        - the Plex blobs database (`--plex-blobs-db`)
-        - the `Lossless` music-tagger catalog (`--lossless-catalog`)
-        - the `Lossy` music-tagger catalog (`--lossy-catalog`)
-    2. Compares the working copies against the rules in the registry (`src/rules/__init__.py`), to identify all items requiring changes.
-    3. Stops the scratch server, puts the copies of the databases into it, and restarts the scratch server.
-    4. Applies the rules that use the Plex API to the scratch server, and stops at the first change that fails. Then stops the scratch server.
-    5. Applies the rules that use SQL to the database files.
-    6. Writes the report, and copies the finished databases from the scratch server to `finished/` in the output folder.
-3. I read the report, and check the result in the web interface of the scratch server. After a sign-in, the web interface opens on the production server. Don't forget to switch to the `plex-test` server! The utility leaves the scratch server stopped. I start it with `docker --context synology start plex-test`, and stop it again with `docker --context synology stop -t 60 plex-test` when I am done.
-4. I copy the finished databases into production, and restart Plex.
-
-With `--dry-run`, the utility copies the databases, finds the changes, and writes the report. It starts no server and changes no database.
-
 Options:
-
+- `--dir DIR` - Folder of the library, for example `/Volumes/TheLibrary/Audio/Lossless`. Required.
+- `--library {lossless,lossy}` - Library to work on. Required.
 - `--plex-library-db FILE` - Plex library database to copy
 - `--plex-blobs-db FILE` - Plex blobs database to copy 
-- `--lossless-catalog FILE` - Lossless catalog database to copy
-- `--lossy-catalog FILE` - Lossy catalog database to copy
 - `--data-dir DIR` - Location for working copies of the Plex databases (default: `data/plex_db`).
-- `--catalog-dir DIR` - Location for working copies of the catalog databases (default: `data/catalogs`).
-- `--library {lossless,lossy,both}` - Libraries the rules work on (default: `both`).
-- `--test-server-dir DIR` - Folder of the scratch server (the test server) on the NAS. Not used with `--dry-run`.
+- `--catalog-dir DIR` - Location for the working copy of the catalog database (default: `data/catalogs`).
+- `--extra-folders-file FILE` - YAML file with the folders that Plex's own scan skips because their names start with a dot (default: `config/extra-library-folders.yml`).
+- `--test-server-dir DIR` - Folder location of the test server on the NAS. Not used with `--dry-run`.
 - `--dry-run` - Copy the databases, write the report, and change nothing.
-- `--output-dir DIR` - Folder for the report, and for the finished databases in its subfolder `finished` (default: `results/plex_tagger`).
+- `--test-set FILE` - Work on a test library that the utility makes on the test server from the folders in a YAML file (see Testing), instead of on the real library.
+- `--keep-test-library` - With `--test-set`: leave the test library on the test server, so that I can look at it in the web interface. The run also writes the finished databases, which then hold the test library: I never copy them into production.
+- `--output-dir DIR` - Folder for the report and the finished databases (default: the folder of `--dir`).
 - `--log-level LEVEL` - `DEBUG`, `INFO`, `WARNING`, `ERROR`, or `CRITICAL` (default: `INFO`).
-- `--log-file FILE` - Log file, replaced on each run (default: `logs/plex_tagger.log`).
+- `--log-file FILE` - Log file, replaced on each run (default: `plex_tagger.log` in the folder of `--dir`).
 
-A rule may add options of its own. Run `python src/plex_tagger.py --help` to see them.
+With `--dry-run`, the utility copies the databases, compares them with the catalog, and writes a report. It does not start the test server and does not change any databases. The report is `plex_tagger_changes.csv` in `--output-dir`. See `Dry-run Report` section below. A dry run reads the databases that it is given. By default these are the production databases, so a dry run of the second library does not see the changes of the first.
 
-Report: `plex_tagger_changes.csv` in `--output-dir`, with one row for each change of every rule. The header row is written even when there are no changes. The columns are:
+A `live` run (without `--dry-run`) writes the same report with the real results. 
 
-- `rule`, `library` (`lossless` or `lossy`), `item_type` (`artist`, `album`, `track`, or `play_state`), and `item_id` (the Plex row id, as text; empty for a batch).
-- `count` - the number of items the change covers.
-- `where`, `field`, `old_value`, and `new_value` - what is changed, and from what to what.
-- `method` - `api` or `sql`.
-- `status` - `planned` (a dry run, or a change that was not reached), `applied`, `skipped`, or `failed`. The `message` column holds the reason for `skipped` or `failed`, or a note from the rule.
+The terminal shows a numbered progress bar for each step of a run (`Step n of N`), and the log has the details of each step.
 
 Exit codes:
 
@@ -88,71 +66,269 @@ Exit codes:
 - 3 - a file is missing or cannot be read or written
 - 4 - invalid data
 
-Production commands. Every option is shown with its default, so that each can be changed. First run with `--dry-run` and read the report (`results/plex_tagger/plex_tagger_changes.csv`). It copies the databases, which takes a few minutes, and changes nothing:
+### Dry-run Report
 
-#### Dry-run
+For each kind of change, it reports a count of the required changes in the library of the run. The columns are:
+
+- `item_type` - the kind of change (see below).
+- `count` - the number of items or rows that the change covers. It is empty for a row that a dry run cannot predict (`artist_title`, `album_title`, `merge_artist`, `merge_album`, `track_title`, `track_number`, `track_disc`, and `lock`).
+- `method` - `api` or `sql`. It is empty for a row that only reports a problem of the files or the catalog.
+- `status` - `planned` (a dry run, or a change that was not reached), `applied`, `skipped`, or `failed`.
+- `message` - actionable discrepancies between the disk and the catalog that must be fixed before a live run
+
+The kinds of change (`item_type`) are in this order:
+
+- `rescan_track`, `rescan_album`, `rescan_artist` - tracks, albums, and artists of the library that Plex scans again
+- `artist_title`, `album_title` - artist rows and album rows that are renamed to the name or title of the catalog. A dry run cannot count them.
+- `merge_artist` - artist rows that are merged into another artist row of the same name (after the renames). A dry run cannot count them.
+- `merge_album` - album rows merged into another row of the same folder. A dry run cannot count them.
+- `separate_album` - album rows that hold more than one album folder and are separated. In a dry run the count is the most that a scan can mix, predicted from the catalog.
+- `track_title`, `track_number`, `track_disc` - tracks whose title, track number, or disc number is set from the catalog (a track without a disc number gets no disc). A dry run cannot count them.
+- `track_artist`, `track_date`, `track_genres`, `album_date`, `album_genres`, `artist_genres` - items that are set from the tags of the catalog
+- `sort_title_track`, `sort_title_album`, `sort_title_artist` - items whose sort title is set to the title
+- `clear_audience_rating`, `clear_collection`, `clear_content_rating`, `clear_country`, `clear_format`, `clear_label`, `clear_mood`, `clear_picture`, `clear_rating`, `clear_similar`, `clear_studio`, `clear_style`, `clear_subformat`, `clear_summary`, and `clear_tagline` - the items that hold a value that must be empty and are made empty. A row is written only when its count is above 0.
+- `lock` - the items that were locked. A dry run cannot count them.
+- `delete_blobs`, `delete_media`, `delete_play_queue_items`, `delete_play_queues`, `delete_settings`, `delete_taggings`, and `delete_views` - the rows that the SQL step deletes
+- `dot_folder`, `missing_track`, and `skipped_track` - discrepancies between the files and the catalog that the run reports and does not change. They are written only when the count is above 0.
+- `check_<name>` - a difference between Plex and the catalog after the changes. A row is written only when its count is above 0. A failed check fails the run.
+- `check_finished` - the check of the finished databases. It is always written: `planned` in a dry run, `applied` or `failed` in a run, and `skipped` in a run with `--test-set` and without `--keep-test-library`, which writes no finished databases.
+
+### Workflow:
+
+1. I stop the Plex production server on the NAS. Plex must be stopped before `plex_tagger.py` is launched, so that its databases are complete when they are copied.
+2. I run `plex_tagger.py` for the Lossless library, which performs these steps:
+    2.1. Copies the latest databases to local working folders:
+        - the Plex library database (`--plex-library-db`)
+        - the Plex blobs database (`--plex-blobs-db`)
+        - the music-tagger catalog of the library (`catalog.db` in the folder `--dir`)
+    2.2. Compares the working copies with the catalog, to identify all items requiring changes. With `--dry-run` the run ends here: it writes the report and starts no server.
+    2.3. Stops the test server, puts the copies of the databases into it, and starts the test server.
+    2.4. Empties the library and has Plex scan it again.
+    2.5. Matches each scanned track to its catalog row.
+    2.6. Renames the artist rows and album rows whose name or title differs from the catalog, merges the artist rows that then have one name, and merges album rows that hold one album folder.
+    2.7. Stops the test server, and uses SQL on a copy of its databases: separates album rows that hold more than one album folder, and deletes the play state of the music and every row that points at an item that no longer exists. The step runs on every run. It puts the checked copies back and starts the test server.
+    2.8. Writes every allowed tag from the catalog, and empties every other tag, through the Plex API. Stops at the first change that fails.
+    2.9. Checks the library against the catalog through the API.
+    2.10. Stops the test server, copies the finished databases from the test server to the output folder (the library folder), checks them, and writes the report.
+3. I run `plex_tagger.py` again for the Lossy library, with the same steps. It starts from the finished databases of the first run, not from production: I give them with `--plex-library-db` and `--plex-blobs-db`. Otherwise the finished databases of the second run would lack the changes of the first library, and copying them back would undo those changes.
+4. [Optional] Once step 2.1 is done, I restart the Plex production server so I can use it while `plex_tagger.py` runs: Plex can stay running while the utility runs. Do not add any content to Plex while `plex_tagger.py` runs.
+5. When `plex_tagger.py` completes, I read the report, and check the result in the web interface of the test server. 
+  - The web interface opens on the production server. Don't forget to switch to the `plex-test` server!
+  - The utility leaves the test server stopped. I start it with `docker --context synology start plex-test`, and stop it again with `docker --context synology stop -t 60 plex-test` when I am done.
+6. I stop the Plex production server again, copy the finished databases of the second run (the Lossy folder) into production, and restart the production server. The production server must be stopped when the results are copied back.
+
+### Dry-run
 
 ```bash
 python src/plex_tagger.py \
+  --dir /Volumes/TheLibrary/Audio/Lossless \
+  --library lossless \
   --plex-library-db "/Volumes/PlexMediaServer/AppData/Plex Media Server/Plug-in Support/Databases/com.plexapp.plugins.library.db" \
   --plex-blobs-db "/Volumes/PlexMediaServer/AppData/Plex Media Server/Plug-in Support/Databases/com.plexapp.plugins.library.blobs.db" \
-  --lossless-catalog /Volumes/TheLibrary/Audio/Lossless/catalog.db \
-  --lossy-catalog /Volumes/TheLibrary/Audio/Lossy/catalog.db \
   --data-dir data/plex_db \
   --catalog-dir data/catalogs \
-  --library both \
   --test-server-dir /Volumes/docker/plex-test \
-  --output-dir results/plex_tagger \
   --log-level INFO \
-  --log-file logs/plex_tagger.log \
   --dry-run
 ```
 
-When the report is right, stop Plex in production (see the workflow above) and run the `live` command below. The databases are copied from the production files, and the finished databases are written to `results/plex_tagger/finished/`:`
+The report is `/Volumes/TheLibrary/Audio/Lossless/plex_tagger_changes.csv`, and the log is `/Volumes/TheLibrary/Audio/Lossless/plex_tagger.log`. For the Lossy library, give `--dir /Volumes/TheLibrary/Audio/Lossy` and `--library lossy`.
 
-#### Live Run
+After reviewing the report, stop the production Plex server (see the workflow above) and run the `live` commands below. The first run copies the databases from the production files, and writes the finished databases to the Lossless folder:
+
+### Live Run
 
 ```bash
+# First run: the Lossless library, from the production databases.
 python src/plex_tagger.py \
+  --dir /Volumes/TheLibrary/Audio/Lossless \
+  --library lossless \
   --plex-library-db "/Volumes/PlexMediaServer/AppData/Plex Media Server/Plug-in Support/Databases/com.plexapp.plugins.library.db" \
   --plex-blobs-db "/Volumes/PlexMediaServer/AppData/Plex Media Server/Plug-in Support/Databases/com.plexapp.plugins.library.blobs.db" \
-  --lossless-catalog /Volumes/TheLibrary/Audio/Lossless/catalog.db \
-  --lossy-catalog /Volumes/TheLibrary/Audio/Lossy/catalog.db \
   --data-dir data/plex_db \
   --catalog-dir data/catalogs \
-  --library both \
   --test-server-dir /Volumes/docker/plex-test \
-  --output-dir results/plex_tagger \
-  --log-level INFO \
-  --log-file logs/plex_tagger.log
+  --log-level INFO
+
+# Second run: the Lossy library, from the finished databases of the first run.
+python src/plex_tagger.py \
+  --dir /Volumes/TheLibrary/Audio/Lossy \
+  --library lossy \
+  --plex-library-db /Volumes/TheLibrary/Audio/Lossless/com.plexapp.plugins.library.db \
+  --plex-blobs-db /Volumes/TheLibrary/Audio/Lossless/com.plexapp.plugins.library.blobs.db \
+  --data-dir data/plex_db \
+  --catalog-dir data/catalogs \
+  --test-server-dir /Volumes/docker/plex-test \
+  --log-level INFO
 ```
 
-Every option has a default, so `python src/plex_tagger.py --dry-run` and `python src/plex_tagger.py` run the same commands.
+When both live runs are complete, review the updated database in the test server, and copy the finished databases of the second run, which are in the Lossy folder, back to the production server (see the workflow above).
 
 ## Rules
 
-The utility goes through the rules in `src/rules/__init__.py`, in order. Each rule that is implemented is described here: what the rule enforces, what the utility changes, the method (API or SQL), and the options the rule adds.
+This utility ensures that every track, album, and artist in the Plex music libraries `Lossless` and `Lossy` follows my tagging standards (described in the `music-tagger` repo). The standards have two levels, and use eight tags:
+  - Track-level standards are enforced via tags in the audio files, `music-tagger --catalog` records them in a catalog database for each library
+  - Album-level standards are enforced via on-disk file and folder structure. `music-tagger --standardize` organizes the disk structure to comply with the album-level standards.
+  - Each FLAC or MP3 file has up to eight tags: `ARTIST`, `ALBUMARTIST`, `ALBUM`, `TITLE`, `TRACKNUMBER`, `DISCNUMBER`, `DATE`, `GENRE`
 
-### duplicate-artists
+Plex maps these tags to tracks, albums, and/or artists.
 
-Enforces: each artist has one row per library.
+The utility skips a track that lacks a four-digit `DATE`, an `ARTIST` tag, or the path `Super-Genre/Genre/Artist/[Grouping]/[YYYY] Album[/Disc N]/NN - Title`. It changes nothing for a skipped track, and for an album or artist that holds skipped tracks only. The report lists each skipped track (`skipped_track`).
 
-What the utility changes: for each group it merges the other rows into the row with the lowest id (the oldest). Moves the albums and tracks of the merged rows to the surviving row, and deletes the merged rows.
+### 1. Track-level tags
 
-Method: API, on the scratch server.
+Track-level standards are enforced via the tags in the audio files. `music-tagger --catalog` records them in the catalog of each library, and the catalog is the source of truth for Plex. Plex stores these tags on each track. The utility sets each one from the catalog, and locks it, so that a later scan or edit cannot change it:
+  - `Title`, from `TITLE`. The scan reads it, and the utility sets it on a track where it differs.
+  - `Sort Title`, from `TITLE`. Plex makes its own sort title, which drops a leading article and changes accents. The utility sets it to the title.
+  - `Track`, from `TRACKNUMBER`. The scan reads it, and the utility sets it on a track where it differs.
+  - `Disc`, from `DISCNUMBER`. The scan reads it. The scan sometimes writes a disc number into a track that has none, so the utility sets the disc on a track where it differs, and clears it on a track without a disc number.
+  - `Artist`, from `ARTIST`. It may hold several names, joined with `; `, and Plex keeps the whole joined text. The scan does not set it for every track, so the utility sets it.
+  - `Originally Available`, from `DATE`, as January 1 of that year. `DATE` may differ between the tracks of an album, so each track gets its own.
+  - `Genre`, from `GENRE`.
 
-Report: one row for each group. `item_id` is the surviving row, `count` is the number of rows in the group, `where` is the artist name, `old_value` lists the rows as `<id> (<albums> albums, <tracks> tracks)`, `new_value` is the surviving id, and `message` notes any album titles that occur under more than one row.
+A track shows an `Album` and an `Album Artist` too. Plex does not store them on the track: it shows them from the album row and the artist row above it (sections 2 and 3).
 
-Options: none.
+The standards allow no value in the other tags that Plex stores on a track. The utility empties each of them:
+  
+  `Audience Rating`, `Background`, `Banner`, `Clear Logo`, `Collection`, `Content Rating`, `Country`, `Format`, `Label`, `Mood`, `Poster`, `Rating`, `Similar`, `Square Art`, `Studio`, `Style`, `Subformat`, `Summary`, `Tagline`, `Theme`, `User Rating` (every account)
+
+### 2. Album-level tags
+
+Album-level standards are enforced via the on-disk file and folder structure. `music-tagger --standardize` organizes the folders: `Super-Genre/Genre/Artist/[Grouping]/[YYYY] Album`. An album folder holds the audio files, or two or more `Disc N` folders that themselves hold audio files. The utility reads the path to find the album folder, the artist folder, and the genre folder. Plex has no field for the super-genre or the grouping.
+
+Plex builds an album row from the tracks that share an album folder. There is one row for each album folder. The name `[YYYY] ALBUM` is unique for an artist, so folders of one artist with the same `ALBUM` and different years are separate rows. Plex's own scan can put two such folders into one row. The utility merges the extra rows of one folder, and separates rows that hold two folders.
+
+Plex stores these tags on each album. The utility sets each one from the catalog, and locks it:
+  - `Album`, from `ALBUM`, the same on all tracks of the album. The scan reads it, and the utility renames an album row where it differs (one call for each row). The utility takes the `ALBUM` of the first track of the album, so `ALBUM` must be the same on all tracks of an album folder.
+  - `Sort Album`, from `ALBUM`.
+  - `Originally Available`, from the earliest `DATE` of its tracks (the folder year `[YYYY]`), as January 1 of that year. Plex sets `Year` with it.
+  - `Genre`, from the distinct `GENRE` values of its tracks, in order of first use. The utility adds the missing genres and removes the others.
+
+The artist row above the album gives the album its `Artist`. The other tags that Plex stores on an album must be empty. The utility empties each of them:
+
+  `Audience Rating`, `Background`, `Banner`, `Clear Logo`, `Collection`, `Content Rating`, `Country`, `Format`, `Label`, `Mood`, `Poster`, `Rating`, `Similar`, `Square Art`, `Studio`, `Style`, `Subformat`, `Summary`, `Tagline`, `Theme`, `User Rating` (every account)
+
+### 3. Artist-level tags
+
+Plex builds an artist row from the albums of one artist. Plex stores these tags on each artist. The utility sets each one from the catalog, and locks it:
+  - `Artist`, from `ALBUMARTIST` if the tracks have it, otherwise from `ARTIST`. It equals the name of the artist folder (music-tagger enforces this, and the utility does not read the folder name). A single-artist album has no `ALBUMARTIST`. A compilation has `ALBUMARTIST` equal to the artist folder. The scan builds the row, and the utility renames a row whose name differs from the catalog (one call for each row), and then merges the rows of one name. A row whose albums call for two different names is an error: the utility renames nothing for it.
+  - `Sort Artist`, from the artist name.
+  - `Genre`, from the union of the genres of its albums.
+
+The other tags that Plex stores on an artist must be empty. The utility empties each of them:
+
+  `Audience Rating`, `Background`, `Banner`, `Clear Logo`, `Collection`, `Content Rating`, `Country`, `Format`, `Label`, `Mood`, `Poster`, `Rating`, `Similar`, `Square Art`, `Studio`, `Style`, `Subformat`, `Summary`, `Tagline`, `Theme`, `User Rating` (every account)
+
+### 4. How the utility works
+
+The utility works on the test server. The libraries keep their section ids, names, and settings, and the other libraries are not touched.
+
+1. Empties the library of the run and has Plex scan it again. Everything the scan wrote is set from the catalog in the next steps.
+
+2. Matches each scanned track to its catalog row by the path of the file, and reports a track or a catalog row without a partner (`missing_track`).
+
+3. Renames the artist rows and the album rows whose name or title differs from the catalog, through the Plex API (`artist_title`, `album_title`). It then merges the artist rows that have one name into the row with the lowest id (`merge_artist`).
+
+4. Merges album rows that hold only one album folder into the row with the lowest id.
+
+5. Plex's scanner can sometimes put two folders of one artist with the same `ALBUM` tag into one row. No API call can undo that, I must use SQL. The utility stops the test server, moves the tracks to their own rows on a copy of the library database, checks the copy, and starts the server on it. Nothing is changed when a check fails.
+
+6. Fixes what the scan leaves wrong or empty, and locks each field. The utility reads each library first and fixes only rows that differ: 
+ - the title, the track number, and the disc number of each track (`TITLE`, `TRACKNUMBER`, and `DISCNUMBER`, through the Plex API in batches of 100 tracks with one value; no disc number clears the disc)
+ - the year and date of each track (its own `DATE`, January 1)
+ - the date of each album (the earliest `DATE` of its tracks, January 1)
+ - the genres of each album and of each artist
+ - the track artist of each track (its `ARTIST` tag)
+ - the sort title of each artist, album, and track (the title)
+
+Folders whose names start with a dot are skipped by the scanner. They are listed in `config/extra-library-folders.yml` (keys `lossless` and `lossy`, each a list of absolute Plex folders), and the utility adds each as a further folder of its library.
 
 ## Testing
 
-The tests use temporary SQLite files and a local HTTP stub. They never use the NAS or a Plex server.
+There are two kinds of tests. The quick tests use fakes and run in under a minute. The test on live files uses real music files on the test server and takes longer.
+
+### Quick tests with fakes
+
+The tests use temporary SQLite files, a local HTTP stub, and fakes of Docker, the share, and the Plex server. They never use the NAS or a Plex server. A fake does not prove the real thing, so they do not replace the test on live files.
 
 ```bash
 mamba activate plex-tagger
 pytest
 ```
+
+### Test on live files
+
+The libraries are corrected over time, so a fixed set of folders stops being a good test once its tags and folders are right. For that reason a test set is a personal file that is not committed and that no other file names. I build a new one when I need it.
+
+To build a test set:
+
+1. Pick a few genre folders (or artist folders) of one library that hold the problems the run must handle. Look for: two album folders of one artist with the same `ALBUM` tag, albums with mixed `DATE` tags, albums with `DATE` 1970, multi-disc albums, multi-valued artists, and dot folders. The catalog tables hold the tags, so a query on them finds these.
+2. Keep the set small. The run time grows with the number of tracks: a set of 16,000 FLAC tracks takes about an hour.
+3. Write a YAML file, for example `config/my-test-set.yml`:
+
+    ```yaml
+    name: my-set
+    library: lossless
+    folders:
+      - /volume1/TheLibrary/Audio/Lossless/Jazz/Hard Bop
+      - /volume1/TheLibrary/Audio/Lossless/Metal/Heavy Metal
+    ```
+
+    - `name` becomes part of the name of the test library (`rebuild-test-my-set`).
+    - `library` is `lossless` or `lossy`.
+    - Each folder is the path inside the Plex container (the paths of the library on the NAS), below the library folder, with no closing slash. The utility stops with an error when a folder is outside the library or holds no catalog track.
+
+Run it on local copies, so that nothing is read from the production folders. First run `src/01_copy_databases.py`:
+
+```bash
+python src/01_copy_databases.py \
+  --source-dir "/Volumes/PlexMediaServer/AppData/Plex Media Server/Plug-in Support/Databases" \
+  --dest-dir data/plex_db \
+  --log-level INFO \
+  --log-file logs/01_copy_databases.log
+```
+
+Then copy the catalog of the library of the test set to a local folder, and give that folder as `--dir`. The run then reads and writes nothing on the music share:
+
+```bash
+mkdir -p data/lossless
+cp /Volumes/TheLibrary/Audio/Lossless/catalog.db data/lossless/catalog.db
+```
+
+Then run the full test command:
+
+```bash
+python src/plex_tagger.py \
+  --dir data/lossless \
+  --library lossless \
+  --plex-library-db data/plex_db/com.plexapp.plugins.library.db \
+  --plex-blobs-db data/plex_db/com.plexapp.plugins.library.blobs.db \
+  --data-dir data/run_plex_db \
+  --catalog-dir data/run_catalogs \
+  --test-server-dir /Volumes/docker/plex-test \
+  --test-set config/my-test-set.yml \
+  --keep-test-library \
+  --output-dir results/test_set \
+  --log-file logs/test_set.log
+```
+
+The terminal shows a numbered progress bar for each step. The log has the details of every step.
+
+What the run does:
+
+1. Copies the databases and the catalog, as a normal run does, and loads the copies into the test server.
+2. Makes one test library from the folders of the set on the test server. The music folders are mounted read-only, so no music file can change. The real library is not touched.
+3. Runs the steps on the test library: scan, match, merge, the SQL step, fill, and check.
+4. Writes the report to `results/test_set/plex_tagger_changes.csv` and the log to `logs/test_set.log`. It writes no finished databases, except with `--keep-test-library`: then it writes them to `--output-dir` and checks them, and they hold the test library. Use a local `--output-dir` for such a run, and never copy those databases into production.
+5. Deletes the test library at the end. With `--keep-test-library` it leaves the library, and stops the test server. Each later run loads fresh copies of the databases, so a library left behind is discarded at the next run.
+
+To look at the result:
+
+1. Read the report. A successful run ends with `Run completed successfully` in the log, and no `check` row has the status `failed`.
+2. Start the test server with `docker --context synology start plex-test`.
+3. Open the Plex web app. It opens on the production server after a sign-in, so choose More in the sidebar and switch to `plex-test`. Check that the identifier in the address bar equals the `machineIdentifier` of `http://<NAS>:32402/identity`. Reload the page after each change.
+4. Open the test library and look at the albums the set was chosen for: the album years, the genres of an album and of its artist, the track artists, and that each album folder has its own album.
+5. Stop the test server with `docker --context synology stop -t 60 plex-test`.
 
 ## Supporting Scripts
 
@@ -419,6 +595,8 @@ Confirm each line ends in 200
 
 ### Using the test server
 
+To make a test library from real music files on this server, see "Test on live files" under Testing.
+
 #### Make a pristine copy
 
 The pristine copy is the test server as it is right after setup, with the production library contents and the settings of step 7. Make it once, right after step 7, before any test.
@@ -487,8 +665,8 @@ plex-tagger/
 |-- .gitignore
 |-- config/
 |   |-- plex-tagger.yml
+|   |-- extra-library-folders.yml
 |   |-- plex-test-compose-template.yaml
-|   `-- plex-test-compose.yaml    (your copy of the template; do not commit)
 |-- docs/
 |   |-- plex-schema.md
 |   |-- plex-access.md
@@ -499,10 +677,10 @@ plex-tagger/
 |   |-- plex_data.py
 |   |-- plex_api.py
 |   |-- plex_changes.py
+|   |-- plex_sql.py
+|   |-- library_compare.py
 |   |-- scratch_server.py
-|   |-- rules/
-|   |   |-- __init__.py
-|   |   `-- duplicate_artists.py
+|   |-- rebuild_library.py
 |   |-- 01_copy_databases.py
 |   |-- 02_export_structure.py
 |   |-- 03_export_tables.py
@@ -514,17 +692,19 @@ plex-tagger/
 `-- logs/       (ignored by git)
 ```
 
-- `config/` - the conda environment (`plex-tagger.yml`) and the compose template of the test server (`plex-test-compose-template.yaml`) and your filled-in copy of it (`plex-test-compose.yaml`, not committed; see Test server).
+- `config/` - the conda environment (`plex-tagger.yml`), the folders that the scanner skips (`extra-library-folders.yml`), and the compose template of the test server (`plex-test-compose-template.yaml`).
 - `docs/` - how the Plex databases are built (`plex-schema.md`) and the ways to change them (`plex-access.md`)
 - `src/` - the utility and the study scripts.
-    - `plex_tagger.py` - the utility: the command line, the run, and the loop over the rules.
-    - `plex_tagger_helper.py` - functions shared by the utility and the study scripts: logging, opening and copying a database, and CSV values.
+    - `plex_tagger.py` - the utility: the command line and the run.
+    - `plex_tagger_helper.py` - functions shared by the utility and the study scripts: logging, the numbered progress bars, opening and copying a database, and CSV values.
     - `plex_data.py` - the copy of the newest databases, read-only access to the copies, the library section ids, and the paths that link a Plex track to its catalog row.
     - `plex_api.py` - the Plex API client, the identity check of the server, and the removal of the token from the log.
     - `plex_changes.py` - the record of a change, the context of a run, and the report.
-    - `scratch_server.py` - the control of the scratch server: the Docker commands, the address, the stop, the load of the databases, the start and the wait, and the finished databases.
-    - `rules/` - one module for each rule (`duplicate_artists.py`), and the registry (`__init__.py`) that lists the rules in the order they run.
+    - `plex_sql.py` - SQL on copies of the databases of the stopped test server: the search for album rows that hold more than one album folder, the move of tracks and the creation of album rows, the delete of the play state of the music and of every row that points at an item that does not exist (the library and the blobs database), the counts of these rows for the dry run, and the checks of the edited files.
+    - `library_compare.py` - what Plex must hold for each track, album, and artist (from the catalog), the state that Plex holds (from a database copy or from the API), the differences, and the calls that fill the library.
+    - `scratch_server.py` - the control of the test server: the Docker commands, the address, the stop, the load of the databases, the start and the wait, and the finished databases.
+    - `rebuild_library.py` - the steps of the run, in order: the library to work on, the planned changes of the dry run, the empty and the scan, the match and the merge, the SQL step, the fill, the checks, and the check of the finished databases.
     - `01_copy_databases.py` to `04_run_query.py` - the study scripts, numbered in the order they run. They read the Plex databases to study them. The utility does not use them.
 - `src/sql/` - the numbered SQL queries behind the findings.
 - `tests/` and `pytest.ini` - the tests of the utility (see Testing).
-- `results/plex_tagger/` - the report of the utility, `plex_tagger_changes.csv`, and the finished databases in `finished/`. The log is `logs/plex_tagger.log`, and the working copies of the databases are `data/plex_db/` and `data/catalogs/`.
+- The folder of the library (`--dir`) - the report of the utility, `plex_tagger_changes.csv`, the log, `plex_tagger.log`, and the finished databases, with no subfolder. The working copies of the databases are in `data/plex_db/` and `data/catalogs/`.

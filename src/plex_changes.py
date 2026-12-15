@@ -20,18 +20,20 @@ import logging
 import sqlite3
 from dataclasses import dataclass, field, fields
 from pathlib import Path
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 # Local imports
 from plex_api import PlexClient
 from plex_data import (
-    LIBRARIES,
     find_library_sections,
     open_catalog,
     open_library_database,
     prepare_copies,
 )
-from plex_tagger_helper import format_csv_value
+from plex_tagger_helper import CATALOG_FILE_NAME, format_csv_value
+
+if TYPE_CHECKING:
+    from scratch_server import ScratchServer
 
 ################################################################################
 ### Constants
@@ -48,32 +50,20 @@ logger = logging.getLogger(__name__)
 
 @dataclass
 class Change:
-    """One change that a rule wants to make, or a batch of the same change.
+    """One row of the report: one kind of change in the library of the run.
 
     Attributes:
-        rule: The NAME of the rule
-        library: "lossless" or "lossy"
-        item_type: "artist", "album", "track", or "play_state"
-        item_id: The Plex row id as text, or empty for a batch
-        count: The number of items the change covers (1 for one item)
-        where: A readable place: the artist name, the album folder path, or the scope of a batch
-        field: The field to change, for example "merge" or "year"
-        old_value: The value now, as text
-        new_value: The value wanted, as text
-        method: "api" or "sql"
+        item_type: The kind of change, for example "rescan_track", "artist_title", "album_title", "merge_artist",
+            "track_title", "track_number", "track_disc", "track_date", "clear_summary", "delete_settings",
+            or "check_track_title"
+        count: The number of items (or rows) that the change covers, or None when a dry run cannot predict it
+        method: "api" or "sql", or empty for a row that only reports a problem of the files or the catalog
         status: "planned", "applied", "skipped", or "failed"
-        message: Empty, or the reason for "skipped" or "failed"
+        message: Empty, or text that tells what to act on: every example, or the problems of a failed check
     """
 
-    rule: str
-    library: str
     item_type: str
-    item_id: str
-    count: int
-    where: str
-    field: str
-    old_value: str
-    new_value: str
+    count: Optional[int]
     method: str
     status: str = "planned"
     message: str = ""
@@ -88,25 +78,31 @@ REPORT_COLUMNS = [f.name for f in fields(Change)]
 
 @dataclass
 class RunContext:
-    """What every rule needs in one run.
+    """What the steps of one run need.
 
     Attributes:
         args: The parsed arguments
         paths: The paths of the working copies, by key
-        libraries: The libraries the rules work on
-        sections: The Plex section ids of each selected library
+        library: The library the run works on, "lossless" or "lossy"
+        sections: The Plex section ids of the library
         library_database: The read-only connection to the Plex library database
-        catalogs: The read-only connection to the catalog database of each selected library
-        client: The Plex client of the scratch server. It is None in a dry run, and is set when the scratch server is ready
+        catalog: The read-only connection to the catalog database of the library
+        client: The Plex client of the test server. It is None in a dry run, and is set when the test server is ready
+        scratch: The test server itself (the SQL step must stop and start it). It is None in a dry run
+        report: The changes of the run, in order. The run fills it, and writes it to the report file
+        state: What the steps keep between them, by name (for example the counts that its last check found)
     """
 
     args: argparse.Namespace
     paths: dict[str, Path]
-    libraries: list[str]
-    sections: dict[str, list[int]]
+    library: str
+    sections: list[int]
     library_database: sqlite3.Connection
-    catalogs: dict[str, sqlite3.Connection] = field(default_factory=dict)
+    catalog: sqlite3.Connection
     client: Optional[PlexClient] = None
+    scratch: Optional["ScratchServer"] = None
+    report: list[Change] = field(default_factory=list)
+    state: dict = field(default_factory=dict)
 
     @classmethod
     def from_arguments(cls, args: argparse.Namespace) -> "RunContext":
@@ -120,50 +116,45 @@ class RunContext:
 
         Raises:
             FileNotFoundError: If a source file is missing
-            ValueError: If a copy fails its check, or a selected library has no section
+            ValueError: If a copy fails its check, or the library has no section
         """
         sources = {
             "library": args.plex_library_db,
             "blobs": args.plex_blobs_db,
-            "lossless_catalog": args.lossless_catalog,
-            "lossy_catalog": args.lossy_catalog,
+            "catalog": args.dir / CATALOG_FILE_NAME,
         }
         paths = prepare_copies(sources, args.data_dir, args.catalog_dir)
-        libraries = LIBRARIES if args.library == "both" else [args.library]
 
         library_database = open_library_database(paths["library"])
         try:
-            all_sections = find_library_sections(library_database)
-            sections = {library: all_sections[library] for library in libraries}
-            for library, ids in sections.items():
-                if not ids:
-                    raise ValueError(f"The Plex database has no music section for the {library} library")
-                logger.info(f"The {library} library is Plex section {', '.join(str(i) for i in ids)}")
-            catalogs = {library: open_catalog(paths[f"{library}_catalog"]) for library in libraries}
+            sections = find_library_sections(library_database)[args.library]
+            if not sections:
+                raise ValueError(f"The Plex database has no music section for the {args.library} library")
+            logger.info(f"The {args.library} library is Plex section {', '.join(str(i) for i in sections)}")
+            catalog = open_catalog(paths["catalog"])
         except Exception:
             library_database.close()
             raise
 
-        return cls(args, paths, libraries, sections, library_database, catalogs)
+        return cls(args, paths, args.library, sections, library_database, catalog)
 
     def close(self) -> None:
         """Close the connections to the working copies."""
         self.library_database.close()
-        for connection in self.catalogs.values():
-            connection.close()
+        self.catalog.close()
 
 ################################################################################
 ### The report
 ################################################################################
 
 def write_report(changes: list[Change], path: Path) -> None:
-    """Write the changes of all rules to one CSV file.
+    """Write the changes of the run to one CSV file.
 
     The header row is written even when there are no changes, so an empty report
-    shows that every rule holds. Ids stay text.
+    shows that there is nothing to change. Ids stay text.
 
     Args:
-        changes: The changes, in the order of the rules
+        changes: The changes, in order
         path: The CSV file to write
     """
     path.parent.mkdir(parents=True, exist_ok=True)

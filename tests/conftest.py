@@ -25,6 +25,7 @@ from typing import Callable, Optional
 import pytest
 
 import plex_tagger
+import plex_tagger_helper
 import scratch_server
 
 ################################################################################
@@ -34,7 +35,7 @@ import scratch_server
 FAKE_TOKEN = "FAKE-TOKEN-0123456789"
 FAKE_SERVER_ID = "fake-server-id-aaaa"
 
-# Fast waits for the tests that start the fake scratch server.
+# Fast waits for the tests that start the fake test server.
 TEST_POLL_SECONDS = 0.01
 TEST_WAIT_SECONDS = 0.3
 
@@ -65,6 +66,13 @@ def reset_root_logger():
             handler.close()
     logging.root.handlers = original_handlers
     logging.root.setLevel(original_level)
+
+@pytest.fixture(autouse=True)
+def reset_steps():
+    """Start every test with no numbered run, and leave none behind."""
+    plex_tagger_helper.start_steps(0)
+    yield
+    plex_tagger_helper.start_steps(0)
 
 ################################################################################
 ### Fake databases
@@ -131,7 +139,8 @@ def source_tree(tmp_path, make_library_database, make_catalog_database) -> dict[
     """Build fake source folders (NAS stand-ins) and the argument values for working folders.
 
     Returns:
-        The folders, by key: source, catalog_source, data, catalog, output, log
+        The folders, by key: source, catalog_source, dir (the Lossless library folder with its catalog), lossy_dir
+        (the Lossy library folder with its catalog), data, catalog, output, log
     """
     source = tmp_path / "nas" / "Databases"
     catalog_source = tmp_path / "nas" / "Audio"
@@ -142,6 +151,8 @@ def source_tree(tmp_path, make_library_database, make_catalog_database) -> dict[
     return {
         "source": source,
         "catalog_source": catalog_source,
+        "dir": catalog_source / "Lossless",
+        "lossy_dir": catalog_source / "Lossy",
         "data": tmp_path / "work" / "plex_db",
         "catalog": tmp_path / "work" / "catalogs",
         "output": tmp_path / "work" / "report",
@@ -165,6 +176,7 @@ class FakePlexServer:
         merge_removes: False makes the merge call answer 200 and change nothing
         merge_status: The status of the answer to the merge call
         requests: The (method, path, headers) of every request received
+        canned: Answers for other requests, by (method, path without the query): (status, JSON body)
         url: The address of the server
     """
 
@@ -181,6 +193,7 @@ class FakePlexServer:
         self.merge_removes = True
         self.merge_status = 200
         self.requests: list[tuple[str, str, dict]] = []
+        self.canned: dict[tuple[str, str], tuple[int, dict]] = {}
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -197,8 +210,18 @@ class FakePlexServer:
                 self.send_header("Content-Length", "0")
                 self.end_headers()
 
+            def answer_canned(self, method: str) -> bool:
+                path = self.path.partition("?")[0]
+                if (method, path) not in outer.canned:
+                    return False
+                status, body = outer.canned[(method, path)]
+                self.send_json(status, body) if body is not None else self.send_empty(status)
+                return True
+
             def do_GET(self):
                 outer.requests.append(("GET", self.path, dict(self.headers)))
+                if self.answer_canned("GET"):
+                    return
                 if self.path == "/identity":
                     if outer.unavailable_answers > 0:
                         outer.unavailable_answers -= 1
@@ -216,8 +239,20 @@ class FakePlexServer:
                 else:
                     self.send_empty(404)
 
+            def do_POST(self):
+                outer.requests.append(("POST", self.path, dict(self.headers)))
+                if not self.answer_canned("POST"):
+                    self.send_empty(404)
+
+            def do_DELETE(self):
+                outer.requests.append(("DELETE", self.path, dict(self.headers)))
+                if not self.answer_canned("DELETE"):
+                    self.send_empty(404)
+
             def do_PUT(self):
                 outer.requests.append(("PUT", self.path, dict(self.headers)))
+                if self.answer_canned("PUT"):
+                    return
                 path, _, query = self.path.partition("?")
                 parts = path.split("/")
                 if len(parts) == 5 and parts[1:3] == ["library", "metadata"] and parts[4] == "merge":
@@ -261,7 +296,7 @@ def closed_server_url() -> str:
     return url
 
 ################################################################################
-### Fake scratch server (Docker and the folder of the test server)
+### Fake test server (Docker and the folder of the test server)
 ################################################################################
 
 class FakeDocker:
@@ -280,11 +315,12 @@ class FakeDocker:
 
         Args:
             port: The port that "docker port" reports
-            database_dir: The Databases folder of the fake test server
+            database_dir: The Databases folder of the fake test server. Its Preferences.xml is two folders up.
         """
         self.commands: list[list[str]] = []
         self.port = port
         self.database_dir = database_dir
+        self.preferences = database_dir.parent.parent / scratch_server.PREFERENCES_FILE
         self.leave_wal_after_stop = False
         self.running = True
 
@@ -292,6 +328,11 @@ class FakeDocker:
         self.commands.append(list(arguments))
         if arguments[:2] == ["context", "inspect"]:
             return "ssh://someone@127.0.0.1\n"
+        if arguments[0] == "exec" and arguments[2] == "cat":
+            # The utility reads Preferences.xml in the container (the view on the share can be empty).
+            return self.preferences.read_text() if self.preferences.exists() else ""
+        if arguments[0] == "exec":
+            return ""
         if arguments[0] == "start":
             self.running = True
         if arguments[0] == "stop":
@@ -379,8 +420,8 @@ def base_arguments(source_tree) -> list[str]:
     return [
         "--plex-library-db", str(source_tree["source"] / "com.plexapp.plugins.library.db"),
         "--plex-blobs-db", str(source_tree["source"] / "com.plexapp.plugins.library.blobs.db"),
-        "--lossless-catalog", str(source_tree["catalog_source"] / "Lossless" / "catalog.db"),
-        "--lossy-catalog", str(source_tree["catalog_source"] / "Lossy" / "catalog.db"),
+        "--dir", str(source_tree["dir"]),
+        "--library", "lossless",
         "--data-dir", str(source_tree["data"]),
         "--catalog-dir", str(source_tree["catalog"]),
         "--output-dir", str(source_tree["output"]),

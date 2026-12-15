@@ -13,7 +13,15 @@ import pytest
 
 import scratch_server
 from plex_api import PlexServerError
-from scratch_server import ScratchServer, read_server_settings, remove_finished_databases, run_docker
+from scratch_server import (
+    EMPTY_FOLDER,
+    PREFERENCES_IN_CONTAINER,
+    ScratchServer,
+    parse_server_settings,
+    read_server_settings,
+    remove_finished_databases,
+    run_docker,
+)
 
 from conftest import FAKE_SERVER_ID, FAKE_TOKEN, FakeClock, FakeDocker, FakePlexServer, build_database
 
@@ -94,6 +102,12 @@ def test_the_server_keeps_the_token_for_the_log_filter(server_folder, fake_serve
     ["port", "other-container", "32400/tcp"],
     ["compose", "down"],
     ["context", "rm", "synology"],
+    ["exec", "plex-test", "ls", "/tmp"],
+    ["exec", "plex-test", "rm", "-rf", "/tmp/emptyloc"],
+    ["exec", "plex-test", "mkdir", "-p", "/volume1/TheLibrary/Audio/new"],
+    ["exec", "plex-test", "cat", "/etc/passwd"],
+    ["exec", "production", "cat", PREFERENCES_IN_CONTAINER],
+    ["exec", "plex-test"],
     [],
 ])
 def test_a_docker_command_that_is_not_allowed_is_refused_and_not_run(monkeypatch, arguments):
@@ -110,6 +124,8 @@ def test_a_docker_command_that_is_not_allowed_is_refused_and_not_run(monkeypatch
     ["start", "plex-test"],
     ["port", "plex-test", "32400/tcp"],
     ["context", "inspect", "synology", "--format", "{{.Endpoints.docker.Host}}"],
+    ["exec", "plex-test", "cat", PREFERENCES_IN_CONTAINER],
+    ["exec", "plex-test", "mkdir", "-p", EMPTY_FOLDER],
 ])
 def test_an_allowed_docker_command_runs_with_the_context_of_the_nas(monkeypatch, arguments):
     seen = []
@@ -223,7 +239,7 @@ def test_load_replaces_the_databases_and_removes_the_old_wal_and_shm_files(serve
 
 
 def test_a_copy_with_the_wrong_size_fails_the_load(server_folder, fake_server, tmp_path, monkeypatch):
-    def short_copy(source, dest):
+    def short_copy(source, dest, **keywords):
         dest.write_bytes(source.read_bytes()[:100])
 
     monkeypatch.setattr(scratch_server, "copy_file", short_copy)
@@ -233,7 +249,7 @@ def test_a_copy_with_the_wrong_size_fails_the_load(server_folder, fake_server, t
 
 
 def test_a_failed_copy_leaves_no_part_file(server_folder, fake_server, tmp_path, monkeypatch):
-    def broken_copy(source, dest):
+    def broken_copy(source, dest, **keywords):
         dest.with_name(dest.name + ".part").write_bytes(b"half")
         raise OSError("the share went away")
 
@@ -252,7 +268,8 @@ def test_start_waits_through_503_answers_and_builds_the_client(server_folder):
     try:
         server, docker, _ = make_server(server_folder, stub)
         server.start_and_wait()
-        assert docker.verbs() == ["start", "context", "port"]
+        assert docker.verbs() == ["start", "context", "port", "exec"]
+        assert docker.commands[3] == ["exec", "plex-test", "cat", PREFERENCES_IN_CONTAINER]
         assert server.client is not None and server.client.token == FAKE_TOKEN
         # Three 503 answers, one good answer, and the identity check.
         assert [path for _, path, _ in stub.requests].count("/identity") == 5
@@ -298,6 +315,8 @@ def test_a_stopped_container_has_no_port_until_it_is_started(server_folder, fake
             state["running"] = True
         if arguments[0] == "port":
             return f"0.0.0.0:{fake_server.port}\n" if state["running"] else ""
+        if arguments[0] == "exec":
+            return server_folder.preferences.read_text()
         return "ssh://someone@127.0.0.1\n"
 
     server = ScratchServer(server_folder.dir, docker_runner=docker)
@@ -344,3 +363,109 @@ def test_old_finished_databases_are_removed(tmp_path):
     (finished / "notes.txt").write_text("keep")
     remove_finished_databases(finished)
     assert [path.name for path in finished.iterdir()] == ["notes.txt"]
+
+
+def make_library_folder(folder):
+    """A library folder: the catalog, a log of another tool, a file that starts like a database name, and music."""
+    (folder / "Artist" / "Album").mkdir(parents=True)
+    kept = {
+        folder / "catalog.db": b"catalog",
+        folder / "standardize.log": b"log",
+        folder / "com.plexapp.plugins.library.db.bak": b"backup",
+        folder / "com.plexapp.plugins.library.blobs.db-journal": b"journal",
+        folder / "Artist" / "Album" / "01.flac": b"music",
+        folder / "Artist" / "com.plexapp.plugins.library.db": b"same name in a subfolder",
+    }
+    for path, content in kept.items():
+        path.write_bytes(content)
+    return kept
+
+
+def test_only_the_two_databases_and_their_side_files_are_removed_from_a_library_folder(tmp_path):
+    kept = make_library_folder(tmp_path)
+    for name in DATABASE_NAMES:
+        for suffix in ("", "-wal", "-shm"):
+            (tmp_path / (name + suffix)).write_bytes(b"old")
+    remove_finished_databases(tmp_path)
+    assert {path: path.read_bytes() for path in kept} == kept
+    assert sorted(path.name for path in tmp_path.iterdir()) == sorted(
+        ["Artist", "catalog.db", "standardize.log", "com.plexapp.plugins.library.db.bak",
+         "com.plexapp.plugins.library.blobs.db-journal"]
+    )
+
+
+def test_the_finished_databases_are_written_into_a_library_folder_and_no_other_file_is_removed(
+    server_folder, fake_server, tmp_path
+):
+    server, _, _ = make_server(server_folder, fake_server)
+    kept = make_library_folder(tmp_path)
+    # Files of an older finished pair: the new pair replaces them, and the side files are removed.
+    (tmp_path / DATABASE_NAMES[0]).write_bytes(b"old")
+    (tmp_path / (DATABASE_NAMES[0] + "-wal")).write_bytes(b"old")
+    (tmp_path / (DATABASE_NAMES[0] + "-shm")).write_bytes(b"old")
+    server.write_finished_databases(tmp_path)
+    assert {path: path.read_bytes() for path in kept} == kept
+    for name in DATABASE_NAMES:
+        assert (tmp_path / name).read_bytes() == (server_folder.database_dir / name).read_bytes()
+    assert not (tmp_path / (DATABASE_NAMES[0] + "-wal")).exists()
+    assert not (tmp_path / (DATABASE_NAMES[0] + "-shm")).exists()
+    # No temporary file is left either.
+    assert not list(tmp_path.glob("*.part"))
+
+
+################################################################################
+### Settings in the container, the empty folder, and the database out of the server
+################################################################################
+
+def test_the_settings_are_parsed_from_the_text_of_preferences():
+    settings = parse_server_settings('<Preferences PlexOnlineToken="abc" ProcessedMachineIdentifier="id1" />', "x")
+    assert (settings.token, settings.machine_identifier) == ("abc", "id1")
+
+
+@pytest.mark.parametrize("text", ["", "not xml", '<Preferences ProcessedMachineIdentifier="id1" />'])
+def test_a_text_that_is_not_preferences_raises_value_error_with_the_source(text):
+    with pytest.raises(ValueError, match="somewhere"):
+        parse_server_settings(text, "somewhere")
+
+
+def test_start_uses_the_settings_in_the_container_not_the_file_on_the_share(server_folder, fake_server):
+    # The file on the share is wrong, as it can be after a restart. The container holds the right one.
+    docker_text = (
+        f'<Preferences PlexOnlineToken="{FAKE_TOKEN}" ProcessedMachineIdentifier="{FAKE_SERVER_ID}" />'
+    )
+    server, docker, _ = make_server(server_folder, fake_server)
+    server_folder.preferences.write_text('<Preferences PlexOnlineToken="stale" ProcessedMachineIdentifier="stale" />')
+    docker.preferences.write_text(docker_text)
+    server.start_and_wait()
+    assert server.client.token == FAKE_TOKEN and server.settings.machine_identifier == FAKE_SERVER_ID
+
+
+def test_the_empty_folder_is_made_in_the_container(server_folder, fake_server):
+    server, docker, _ = make_server(server_folder, fake_server)
+    assert server.make_empty_folder() == "/tmp/emptyloc"
+    assert docker.commands == [["exec", "plex-test", "mkdir", "-p", "/tmp/emptyloc"]]
+
+
+def test_the_database_is_copied_out_of_a_clean_server(server_folder, fake_server, tmp_path):
+    server, _, _ = make_server(server_folder, fake_server)
+    server.fetch_database("library", tmp_path / "out" / "copy.db")
+    source = server_folder.database_dir / "com.plexapp.plugins.library.db"
+    assert (tmp_path / "out" / "copy.db").read_bytes() == source.read_bytes()
+
+
+def test_the_database_is_not_copied_out_of_a_server_that_is_not_clean(server_folder, fake_server, tmp_path):
+    (server_folder.database_dir / "com.plexapp.plugins.library.db-wal").write_bytes(b"x")
+    server, _, _ = make_server(server_folder, fake_server)
+    with pytest.raises(PlexServerError, match="not stopped cleanly"):
+        server.fetch_database("library", tmp_path / "copy.db")
+    assert not (tmp_path / "copy.db").exists()
+
+
+def test_load_can_replace_one_database_and_leaves_the_other(server_folder, fake_server, tmp_path):
+    server, _, _ = make_server(server_folder, fake_server)
+    blobs = server_folder.database_dir / "com.plexapp.plugins.library.blobs.db"
+    before = blobs.read_bytes()
+    new = build_database(tmp_path / "new.db", ["CREATE TABLE fresh (x)"])
+    server.load_databases({"library": new})
+    assert (server_folder.database_dir / "com.plexapp.plugins.library.db").read_bytes() == new.read_bytes()
+    assert blobs.read_bytes() == before
