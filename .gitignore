@@ -36,6 +36,9 @@ __pycache__/
 config/extra-library-folders.yml
 config/plex-test-compose.yaml
 config/test-set.yml
+config/test-lossless.yml
+config/test-lossy.yml
+config/test-small.yml
 
 # Working notes (never committed)
 docs/open-questions.md

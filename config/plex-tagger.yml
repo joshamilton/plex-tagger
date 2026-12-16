@@ -2,6 +2,7 @@ name: plex-tagger
 channels:
   - conda-forge
 dependencies:
+  - docker-cli
   - python=3.14
   - pytest
   - pyyaml

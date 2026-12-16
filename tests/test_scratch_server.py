@@ -27,6 +27,9 @@ from conftest import FAKE_SERVER_ID, FAKE_TOKEN, FakeClock, FakeDocker, FakePlex
 
 DATABASE_NAMES = ["com.plexapp.plugins.library.db", "com.plexapp.plugins.library.blobs.db"]
 
+# A value of PLEX_TEST_HOST in the tests of the container on the NAS
+NAS_ADDRESS = "192.168.1.135"
+
 
 def make_server(server_folder, fake_server, clock=None, **docker_options):
     """Build a ScratchServer on the fake folder with a fake Docker and a fake clock."""
@@ -110,7 +113,11 @@ def test_the_server_keeps_the_token_for_the_log_filter(server_folder, fake_serve
     ["exec", "plex-test"],
     [],
 ])
-def test_a_docker_command_that_is_not_allowed_is_refused_and_not_run(monkeypatch, arguments):
+@pytest.mark.parametrize("test_host", ["", NAS_ADDRESS])
+def test_a_docker_command_that_is_not_allowed_is_refused_and_not_run(monkeypatch, arguments, test_host):
+    if test_host:
+        monkeypatch.setenv("PLEX_TEST_HOST", test_host)
+
     def must_not_run(*args, **kwargs):
         raise AssertionError("subprocess.run was called")
 
@@ -119,15 +126,18 @@ def test_a_docker_command_that_is_not_allowed_is_refused_and_not_run(monkeypatch
         run_docker(arguments)
 
 
-@pytest.mark.parametrize("arguments", [
+ALLOWED_DOCKER_COMMANDS = [
     ["stop", "-t", "60", "plex-test"],
     ["start", "plex-test"],
     ["port", "plex-test", "32400/tcp"],
     ["context", "inspect", "synology", "--format", "{{.Endpoints.docker.Host}}"],
     ["exec", "plex-test", "cat", PREFERENCES_IN_CONTAINER],
     ["exec", "plex-test", "mkdir", "-p", EMPTY_FOLDER],
-])
-def test_an_allowed_docker_command_runs_with_the_context_of_the_nas(monkeypatch, arguments):
+]
+
+
+def record_docker_commands(monkeypatch):
+    """Replace subprocess.run with a function that records the commands, and return the list."""
     seen = []
 
     def fake_run(command, **kwargs):
@@ -135,8 +145,30 @@ def test_an_allowed_docker_command_runs_with_the_context_of_the_nas(monkeypatch,
         return subprocess.CompletedProcess(command, 0, stdout="output\n", stderr="")
 
     monkeypatch.setattr(subprocess, "run", fake_run)
+    return seen
+
+
+@pytest.mark.parametrize("arguments", ALLOWED_DOCKER_COMMANDS)
+def test_an_allowed_docker_command_runs_with_the_context_of_the_nas(monkeypatch, arguments):
+    seen = record_docker_commands(monkeypatch)
     assert run_docker(arguments) == "output\n"
     assert seen == [["docker", "--context", "synology"] + arguments]
+
+
+@pytest.mark.parametrize("arguments", ALLOWED_DOCKER_COMMANDS)
+def test_an_allowed_docker_command_runs_with_no_context_when_the_test_host_is_set(monkeypatch, arguments):
+    monkeypatch.setenv("PLEX_TEST_HOST", NAS_ADDRESS)
+    seen = record_docker_commands(monkeypatch)
+    assert run_docker(arguments) == "output\n"
+    assert seen == [["docker"] + arguments]
+
+
+@pytest.mark.parametrize("value", ["", "   "])
+def test_an_empty_test_host_counts_as_not_set(monkeypatch, value):
+    monkeypatch.setenv("PLEX_TEST_HOST", value)
+    seen = record_docker_commands(monkeypatch)
+    run_docker(["start", "plex-test"])
+    assert seen == [["docker", "--context", "synology", "start", "plex-test"]]
 
 
 def test_a_failed_docker_command_raises_with_its_message(monkeypatch):
@@ -166,7 +198,21 @@ def test_the_address_is_the_host_of_the_context_and_the_port_of_the_container(se
     assert docker.commands[1] == ["port", "plex-test", "32400/tcp"]
 
 
+def test_the_address_is_the_test_host_when_it_is_set_and_no_context_is_read(server_folder, fake_server, monkeypatch):
+    monkeypatch.setenv("PLEX_TEST_HOST", NAS_ADDRESS)
+    server, docker, _ = make_server(server_folder, fake_server)
+    assert server.find_address() == f"http://{NAS_ADDRESS}:{fake_server.port}"
+    assert docker.commands == [["port", "plex-test", "32400/tcp"]]
+
+
 def test_the_production_port_is_refused(server_folder, fake_server):
+    server, _, _ = make_server(server_folder, fake_server, port=32400)
+    with pytest.raises(PlexServerError, match="production"):
+        server.find_address()
+
+
+def test_the_production_port_is_refused_when_the_test_host_is_set(server_folder, fake_server, monkeypatch):
+    monkeypatch.setenv("PLEX_TEST_HOST", NAS_ADDRESS)
     server, _, _ = make_server(server_folder, fake_server, port=32400)
     with pytest.raises(PlexServerError, match="production"):
         server.find_address()
@@ -198,6 +244,20 @@ def test_a_wal_file_that_stays_after_the_stop_fails_the_run(server_folder, fake_
     with pytest.raises(PlexServerError, match="clean stop"):
         server.stop()
     assert clock.now >= 120
+
+
+def test_a_folder_that_synology_makes_does_not_fail_the_stop(server_folder, fake_server):
+    (server_folder.database_dir / "@eaDir").mkdir()
+    server, docker, _ = make_server(server_folder, fake_server)
+    server.stop()
+    assert server.folder_is_clean()
+
+
+def test_a_wal_file_beside_a_synology_folder_still_fails_the_stop(server_folder, fake_server):
+    (server_folder.database_dir / "@eaDir").mkdir()
+    (server_folder.database_dir / "com.plexapp.plugins.library.db-wal").write_bytes(b"leftover")
+    server, _, _ = make_server(server_folder, fake_server)
+    assert not server.folder_is_clean()
 
 
 def test_a_wal_file_that_goes_away_after_a_while_is_accepted(server_folder, fake_server):

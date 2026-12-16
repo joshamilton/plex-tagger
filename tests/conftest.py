@@ -68,6 +68,14 @@ def reset_root_logger():
     logging.root.setLevel(original_level)
 
 @pytest.fixture(autouse=True)
+def clear_test_host(monkeypatch):
+    """Start every test with no PLEX_TEST_HOST, which is set in the container on the NAS.
+
+    A test of the container setting sets it with monkeypatch.setenv.
+    """
+    monkeypatch.delenv(scratch_server.TEST_HOST_VARIABLE, raising=False)
+
+@pytest.fixture(autouse=True)
 def reset_steps():
     """Start every test with no numbered run, and leave none behind."""
     plex_tagger_helper.start_steps(0)

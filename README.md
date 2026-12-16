@@ -164,6 +164,98 @@ python src/plex_tagger.py \
 
 When both live runs are complete, review the updated database in the test server, and copy the finished databases of the second run, which are in the Lossy folder, back to the production server (see the workflow above).
 
+## Running in Docker on a Synology NAS
+
+Plex databases on an NAS are normally reached over a network share (SMB/AFP), which is slow for a large collection. Running the tool in a container on the NAS itself, against its local disk, removes that network bottleneck.
+
+### One-time setup
+
+Add an entry for the NAS to your local machine's `~/.ssh/config` (key-based auth):
+```
+Host synology-nas
+    HostName <nas-ip-or-hostname>
+    User <your-nas-username>
+    IdentityFile <path-to-your-ssh-key>
+```
+
+Create a Docker context on your local machine that points at the NAS over that SSH connection, and make it the active context:
+
+```bash
+docker context create synology --docker "host=ssh://synology-nas"
+docker context use synology
+```
+
+Edit `docker-compose.yml` and change `PLEX_TEST_HOST` to the address of the NAS. The utility uses it as the host of the test server. When it is set, the utility runs `docker` with no `--context`, because Docker in the container is the Docker of the NAS. On the Mac the variable is not set, and nothing changes.
+
+The container runs as your NAS account, not as the user that the image defines. Plex in `plex-test` runs as that account, and it must be able to write the database files that the utility copies into the folder of the test server. Files that belong to another user fail with the mode 755, and Plex then crashes at start-up. In `.env` (copied from `.env.example`, see below), set `NAS_UID` and `NAS_GID` (default 1026 and 100) to the user id and the group id of the account that owns the files you write through the share.
+
+The container needs to belong to a group the Synology ACL grants access to. Check the ACL on your music library folder:
+
+```bash
+synoacltool -get /path/to/your/music/library
+```
+
+Look for a `group:<name>:allow:...rwx...` entry and note that group's gid. Copy `.env.example` to `.env` and set `MUSIC_GID` to it. This adds the container to that group, so it can read and write the mounted library.
+
+The container needs two more groups, because the Synology ACL decides what a process may read and write, not the file mode. Check the ACL of the Plex folders and of the folder of the test server in the same way, and set the other two ids:
+- `ADMIN_GID` (default 101, the group `administrators`) - the only group with full access to the Plex folders and to the folder of the test server.
+- `DOCKER_GID` (default 65539, the group `docker`) - the owner group of the Docker socket, `/var/run/docker.sock`.
+
+The container mounts these paths of the NAS:
+- `/volume1/PlexMediaServer` (read only, at the same path) - the production Plex databases.
+- `/volume1/TheLibrary/Audio` at `/music` - the libraries `/music/Lossless` and `/music/Lossy`, with their catalogs. The report, the log, and the finished databases of a run go to the library folder.
+- `/volume1/docker/plex-test` (at the same path) - the folder of the test server. Give it with `--test-server-dir`.
+- `/var/run/docker.sock` - control of the container `plex-test`.
+
+### Deploy from your local machine
+
+```bash
+./deploy.sh
+```
+
+This builds the image on the NAS's Docker daemon from your local machine's current checkout, and (re)starts the container. Re-run it after any code change you want reflected on the NAS.
+
+### Connect VS Code (Attach to Running Container)
+Open the Command Palette and run "Dev Containers: Attach to Running Container...", then select `plex-tagger`.
+
+### Run the tool
+From a terminal in the attached VS Code window, run the tool as usual but against `/music` and the mounted Plex folder. The working folder is `/workspace`:
+
+```bash
+python src/plex_tagger.py \
+  --dir /music/Lossless \
+  --library lossless \
+  --plex-library-db "/volume1/PlexMediaServer/AppData/Plex Media Server/Plug-in Support/Databases/com.plexapp.plugins.library.db" \
+  --plex-blobs-db "/volume1/PlexMediaServer/AppData/Plex Media Server/Plug-in Support/Databases/com.plexapp.plugins.library.blobs.db" \
+  --test-server-dir /volume1/docker/plex-test \
+  --dry-run
+```
+
+The second run is for the Lossy library. It takes `--plex-library-db` and `--plex-blobs-db` from the finished databases of the first run in `/music/Lossless/`, not from production:
+
+```bash
+python src/plex_tagger.py \
+  --dir /music/Lossy \
+  --library lossy \
+  --plex-library-db /music/Lossless/com.plexapp.plugins.library.db \
+  --plex-blobs-db /music/Lossless/com.plexapp.plugins.library.blobs.db \
+  --test-server-dir /volume1/docker/plex-test
+```
+
+I keep the two live runs in `monthly_plex.sh`, next to `monthly_music.sh` on the music share. It stops at the first failure. Start it in the terminal of the attached window, after `monthly_music.sh`:
+
+```bash
+/music/monthly_plex.sh
+```
+
+With `--test` it runs both libraries on two small test sets on `plex-test`, keeps the test libraries, and writes the output to `/workspace/results/test_lossless` and `/workspace/results/test_lossy` and not to the music share. I use it after a change of the container. The finished databases of a test run hold the test libraries: I never copy them into production.
+
+### Stopping
+```bash
+docker --context synology compose down
+docker context use default
+```
+
 ## Rules
 
 This utility ensures that every track, album, and artist in the Plex music libraries `Lossless` and `Lossy` follows my tagging standards (described in the `music-tagger` repo). The standards have two levels, and use eight tags:
@@ -183,7 +275,7 @@ Track-level standards are enforced via the tags in the audio files. `music-tagge
   - `Track`, from `TRACKNUMBER`. The scan reads it, and the utility sets it on a track where it differs.
   - `Disc`, from `DISCNUMBER`. The scan reads it. The scan sometimes writes a disc number into a track that has none, so the utility sets the disc on a track where it differs, and clears it on a track without a disc number.
   - `Artist`, from `ARTIST`. It may hold several names, joined with `; `, and Plex keeps the whole joined text. The scan does not set it for every track, so the utility sets it.
-  - `Originally Available`, from `DATE`, as January 1 of that year. `DATE` may differ between the tracks of an album, so each track gets its own.
+  - `Originally Available` and `Year`, both from `DATE`, as January 1 of that year. `DATE` may differ between the tracks of an album, so each track gets its own.
   - `Genre`, from `GENRE`.
 
 A track shows an `Album` and an `Album Artist` too. Plex does not store them on the track: it shows them from the album row and the artist row above it (sections 2 and 3).
@@ -663,6 +755,11 @@ docker run --rm -v /volume1/docker:/data busybox rm -rf /data/plex-test # delete
 plex-tagger/
 |-- README.md
 |-- .gitignore
+|-- .dockerignore
+|-- .env.example
+|-- Dockerfile
+|-- docker-compose.yml
+|-- deploy.sh
 |-- config/
 |   |-- plex-tagger.yml
 |   |-- extra-library-folders.yml
@@ -692,6 +789,7 @@ plex-tagger/
 `-- logs/       (ignored by git)
 ```
 
+- `Dockerfile`, `docker-compose.yml`, `.dockerignore`, `.env.example`, and `deploy.sh` - the container on the NAS (see Running in Docker on a Synology NAS). `.env` holds the three group ids and is not committed.
 - `config/` - the conda environment (`plex-tagger.yml`), the folders that the scanner skips (`extra-library-folders.yml`), and the compose template of the test server (`plex-test-compose-template.yaml`).
 - `docs/` - how the Plex databases are built (`plex-schema.md`) and the ways to change them (`plex-access.md`)
 - `src/` - the utility and the study scripts.

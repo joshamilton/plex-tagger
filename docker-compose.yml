@@ -1,0 +1,26 @@
+services:
+  plex-tagger:
+    build:
+      context: .
+      args:
+        - NAS_UID=${NAS_UID}
+        - NAS_GID=${NAS_GID}
+    image: plex-tagger:latest
+    container_name: plex-tagger
+    # The NAS account that owns the Plex files. Plex in plex-test runs as this user (see .env.example)
+    user: "${NAS_UID}:${NAS_GID}"
+    # The groups that the Synology ACLs grant access to (see .env.example)
+    group_add:
+      - "${MUSIC_GID}"
+      - "${ADMIN_GID}"
+      - "${DOCKER_GID}"
+    environment:
+      # The address of the NAS. The utility uses it as the host of the test server, and runs Docker with no context.
+      - PLEX_TEST_HOST=192.168.1.135
+    volumes:
+      - /volume1/PlexMediaServer:/volume1/PlexMediaServer:ro   # the production Plex databases, read only
+      - /volume1/TheLibrary/Audio/:/music                      # the libraries, their catalogs, and the output of a run
+      - /volume1/docker/plex-test:/volume1/docker/plex-test    # the folder of the test server
+      - /var/run/docker.sock:/var/run/docker.sock              # control of the container plex-test
+    command: sleep infinity
+    restart: unless-stopped

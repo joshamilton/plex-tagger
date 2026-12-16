@@ -11,8 +11,9 @@
 ### ready, and copy the finished databases out after a clean stop (into the
 ### library folder, where it touches only those two files and their -wal and -shm
 ### files). Every Docker
-### command goes through run_docker, which allows a few commands only, always
-### with the Docker context of the NAS.
+### command goes through run_docker, which allows a few commands only. They run
+### with the Docker context of the NAS, or with the local Docker when the
+### environment variable PLEX_TEST_HOST is set (in the container on the NAS).
 ################################################################################
 
 ################################################################################
@@ -21,6 +22,7 @@
 
 # Standard library imports
 import logging
+import os
 import subprocess
 import time
 import xml.etree.ElementTree as ElementTree
@@ -42,7 +44,10 @@ from plex_tagger_helper import DATABASE_FILES, check_database, copy_and_check, c
 DEFAULT_TEST_SERVER_DIR = Path("/Volumes/docker/plex-test")
 
 # Docker settings. They are not options: the utility controls this one container only.
+# On the Mac the commands use the Docker context of the NAS. In the container on the NAS Docker is the Docker of
+# the NAS and has no context. There the environment variable PLEX_TEST_HOST holds the address of the NAS.
 DOCKER_CONTEXT = "synology"
+TEST_HOST_VARIABLE = "PLEX_TEST_HOST"
 CONTAINER_NAME = "plex-test"
 CONTAINER_PORT = "32400/tcp"
 STOP_TIMEOUT_SECONDS = 60
@@ -64,6 +69,9 @@ SETTLE_SECONDS = 120
 START_SECONDS = 900
 POLL_SECONDS = 5
 
+# Synology makes folders such as @eaDir (its index) in any folder that it sees. They are not Plex files.
+SYNOLOGY_SYSTEM_PREFIX = "@"
+
 # The files that a database leaves beside it: the write-ahead log and the shared memory file.
 SIDE_FILE_SUFFIXES = ("-wal", "-shm")
 
@@ -78,16 +86,26 @@ logger = logging.getLogger(__name__)
 ### Docker function
 ################################################################################
 
+def get_test_host() -> str:
+    """Give the address of the NAS from the environment variable PLEX_TEST_HOST.
+
+    Returns:
+        The address, or an empty text when the variable is not set or is empty
+    """
+    return os.environ.get(TEST_HOST_VARIABLE, "").strip()
+
+
 def run_docker(arguments: list[str]) -> str:
     """Run one Docker command against the NAS and return what it prints.
 
-    The command always starts with "docker --context synology". It is refused
-    unless it is "stop", "start", or "port" for the container plex-test, "exec" for
-    that container with "cat" of its Preferences.xml or "mkdir -p" of the empty
+    The command starts with "docker --context synology". When the environment variable
+    PLEX_TEST_HOST is set (in the container on the NAS), it starts with "docker" and has no
+    context. It is refused unless it is "stop", "start", or "port" for the container plex-test,
+    "exec" for that container with "cat" of its Preferences.xml or "mkdir -p" of the empty
     folder, or "context inspect" (which reads the address of the NAS).
 
     Args:
-        arguments: The arguments after "docker --context synology"
+        arguments: The arguments after "docker --context synology" (or after "docker")
 
     Returns:
         The standard output of the command
@@ -105,7 +123,7 @@ def run_docker(arguments: list[str]) -> str:
     )
     if not allowed:
         raise PlexServerError(f"Refused a Docker command that is not allowed: {' '.join(arguments)}")
-    command = ["docker", "--context", DOCKER_CONTEXT] + arguments
+    command = ["docker"] + arguments if get_test_host() else ["docker", "--context", DOCKER_CONTEXT] + arguments
     seconds = DOCKER_COMMAND_SECONDS.get(arguments[0], DOCKER_DEFAULT_SECONDS)
     logger.info(f"Running: {' '.join(command)}")
     try:
@@ -233,8 +251,10 @@ class ScratchServer:
     def find_address(self) -> str:
         """Build the address of the test server from Docker.
 
-        The host is the host of the Docker context (the NAS). The port is the one
-        that Docker reports for the container. Port 32400 is production and is refused.
+        The host is the host of the Docker context (the NAS), or the value of the
+        environment variable PLEX_TEST_HOST when it is set (then no context is read).
+        The port is the one that Docker reports for the container. Port 32400 is
+        production and is refused.
 
         Returns:
             The address, for example http://<nas-address>:<test-port>
@@ -242,10 +262,12 @@ class ScratchServer:
         Raises:
             PlexServerError: If the host or the port is not found, or the port is production
         """
-        host_text = self.run_docker(
-            ["context", "inspect", DOCKER_CONTEXT, "--format", "{{.Endpoints.docker.Host}}"]
-        ).strip()
-        host = urlparse(host_text).hostname
+        host = get_test_host()
+        if not host:
+            host_text = self.run_docker(
+                ["context", "inspect", DOCKER_CONTEXT, "--format", "{{.Endpoints.docker.Host}}"]
+            ).strip()
+            host = urlparse(host_text).hostname
         if not host:
             raise PlexServerError("The Docker context has no host address")
         port_lines = self.run_docker(["port", CONTAINER_NAME, CONTAINER_PORT]).strip().splitlines()
@@ -291,10 +313,13 @@ class ScratchServer:
     def folder_is_clean(self) -> bool:
         """Say whether the databases folder holds exactly the two database files.
 
+        The folders that Synology makes for its own index (@eaDir, @tmp) are not counted. They are not from Plex.
+
         Returns:
             True after a clean stop
         """
-        return {path.name for path in self.database_dir.iterdir()} == set(DATABASE_FILES.values())
+        names = {path.name for path in self.database_dir.iterdir() if not path.name.startswith(SYNOLOGY_SYSTEM_PREFIX)}
+        return names == set(DATABASE_FILES.values())
 
     def stop(self) -> None:
         """Stop the server cleanly and wait until only the two database files are left.
