@@ -87,9 +87,10 @@ def setup_logging(log_level: str = "INFO", log_file: Optional[Path] = None) -> N
     if log_file:
         log_file.parent.mkdir(parents=True, exist_ok=True)
         handlers.append(logging.FileHandler(log_file, mode="w"))
-        # Also show warnings and errors in the terminal.
+        # The terminal shows the numbered steps (the progress bars) and the errors that stop a run. Warnings and
+        # notices go to the log only, so that they do not break into the line of a bar.
         console = logging.StreamHandler(sys.stderr)
-        console.setLevel(logging.WARNING)
+        console.setLevel(logging.ERROR)
         handlers.append(console)
 
     logging.basicConfig(
@@ -228,6 +229,18 @@ def step_note(description: str, message: str) -> None:
     logger.info(f"{description}: {message}")
     if sys.stderr.isatty():
         tqdm.write(format_description(label, description) + message, file=sys.stderr)
+
+
+def show_notice(message: str, log: Optional[logging.Logger] = None) -> None:
+    """Write one line to the log. The terminal shows only the numbered steps, so the line is not shown there.
+
+    Use it for a wait that makes no progress by itself, so that the log says what the run is doing.
+
+    Args:
+        message: The text of the line
+        log: The logger of the module that writes the line (default: the logger of this module)
+    """
+    (log or logger).info(message)
 
 
 @contextlib.contextmanager

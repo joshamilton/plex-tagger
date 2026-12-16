@@ -448,8 +448,9 @@ def read_snapshot_from_server(
 ) -> Snapshot:
     """Read a library section through the API of the test server, with the genres and the locks.
 
-    The lists give the values. The read of each item by id gives all genres (a list shows two)
-    and the lock list.
+    The lists give the row ids. The read of each item by id gives the values, all genres (a list shows two)
+    and the lock list. The library is read one page at a time (PlexClient.iter_item_answers), and each answer
+    becomes a PlexItem at once, so that the answers of the API (about 13 KiB for each track) are not kept.
 
     Args:
         client: The client of the test server
@@ -463,9 +464,7 @@ def read_snapshot_from_server(
     """
     snapshot = Snapshot(section)
     for item_type in (ARTIST_TYPE, ALBUM_TYPE, TRACK_TYPE):
-        listed = client.list_items(section, item_type)
-        ids = [int(item["ratingKey"]) for item in listed]
-        for item in client.get_items(ids, progress=progress):
+        for item in client.iter_item_answers(section, item_type, progress=progress):
             plex_item = read_item_from_answer(item, item_type, library)
             if plex_item.locked is None:
                 plex_item.locked = set()

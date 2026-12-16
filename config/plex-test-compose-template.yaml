@@ -11,7 +11,9 @@ services:
     hostname: plex-test
     # After a restart of the NAS, the test server stays off.
     restart: "no"
-    mem_limit: 1g
+    # Memory, and memory plus swap. The scanner of a large library grows for hours, and the kernel kills it at the limit of memory plus swap.
+    mem_limit: 2g
+    memswap_limit: 8g
     ports:
       # The port on the NAS that leads to port 32400 in the container. Use a port that is free on the NAS.
       - "<test-port>:32400/tcp"

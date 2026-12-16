@@ -948,3 +948,119 @@ def test_fill_counts_name_the_unlock_row():
     snapshot.items[1].locked = {"title"}
     counts = lc.fill_counts(plan_off(snapshot))
     assert counts["unlock"] == 1 and "lock" not in counts
+
+################################################################################
+### The read of a library through the API, one page at a time
+################################################################################
+
+class PagedServer:
+    """A stand-in for the Plex client: a library of artists, albums, and tracks that is answered like the API.
+
+    Every answer carries a padding text (about 4 KiB, different for each answer), as the answers of Plex are large.
+    """
+
+    def __init__(self, tracks: int) -> None:
+        self.tracks = tracks
+        self.rows = {
+            ARTIST_TYPE: [(1000 + 1, 0)],
+            ALBUM_TYPE: [(2000 + 1, 1001)],
+            TRACK_TYPE: [(10000 + number, 2001) for number in range(tracks)],
+        }
+        self.container_calls = 0
+
+    def answer(self, row_id: int, item_type: int, parent_id: int, padding: bool = True) -> dict:
+        item = {
+            "ratingKey": str(row_id), "parentRatingKey": str(parent_id), "title": f"title {row_id}", "index": row_id % 50,
+            "Genre": [{"tag": "Rock"}],
+        }
+        if padding:
+            item["padding"] = f"{row_id} " + "x" * 4000
+        if item_type == TRACK_TYPE:
+            item["Media"] = [{"Part": [{"file": f"/volume1/TheLibrary/Audio/Lossless/Rock/Band/[1999] Hits/{row_id}.flac"}]}]
+            item["Field"] = [{"name": "title", "locked": True}]
+        return item
+
+    def get_container(self, path, params=None, timeout=30):
+        self.container_calls += 1
+        if path.startswith("/library/sections/"):
+            rows = self.rows[params["type"]]
+            start, size = params["X-Plex-Container-Start"], params["X-Plex-Container-Size"]
+            return {
+                "totalSize": len(rows),
+                "Metadata": [self.answer(row_id, params["type"], parent) for row_id, parent in rows[start:start + size]],
+            }
+        wanted = {int(part) for part in path.rsplit("/", 1)[1].split(",")}
+        found = [
+            self.answer(row_id, item_type, parent)
+            for item_type, rows in self.rows.items() for row_id, parent in rows if row_id in wanted
+        ]
+        return {"Metadata": found}
+
+
+def make_paged_client(tracks: int):
+    """A client of the paged stand-in (the real methods of the client, with its get_container replaced)."""
+    from plex_api import PlexClient
+    server = PagedServer(tracks)
+    client = PlexClient("http://127.0.0.1:1", "FAKE-TOKEN-0123456789")
+    client.get_container = server.get_container
+    return client, server
+
+
+def read_snapshot_with_all_answers_in_memory(client, section, library):
+    """The read of the library as it was before: all list answers, then all answers by id, then the items."""
+    snapshot = lc.Snapshot(section)
+    for item_type in (ARTIST_TYPE, ALBUM_TYPE, TRACK_TYPE):
+        listed = []
+        while True:
+            container = client.get_container(
+                f"/library/sections/{section}/all",
+                {"type": item_type, "X-Plex-Container-Start": len(listed), "X-Plex-Container-Size": 1000},
+            )
+            page = list(container["Metadata"])
+            listed.extend(page)
+            if not page or len(listed) >= container["totalSize"]:
+                break
+        ids = [int(item["ratingKey"]) for item in listed]
+        answers = []
+        for start in range(0, len(ids), 50):
+            answers.extend(client.get_container("/library/metadata/" + ",".join(str(row_id) for row_id in ids[start:start + 50]))["Metadata"])
+        for item in answers:
+            plex_item = lc.read_item_from_answer(item, item_type, library)
+            if plex_item.locked is None:
+                plex_item.locked = set()
+            snapshot.items[plex_item.row_id] = plex_item
+    return snapshot
+
+
+def test_the_page_by_page_read_gives_the_snapshot_of_the_read_with_all_answers_in_memory():
+    client, _ = make_paged_client(2500)
+    streamed = lc.read_snapshot_from_server(client, 10, "lossless")
+    reference = read_snapshot_with_all_answers_in_memory(client, 10, "lossless")
+    assert len(streamed.items) == 2502
+    assert streamed.items == reference.items
+
+
+def test_the_page_by_page_read_needs_far_less_memory_than_the_read_with_all_answers_in_memory():
+    import tracemalloc
+    client, _ = make_paged_client(2500)
+
+    def peak_of(function):
+        tracemalloc.start()
+        try:
+            function()
+            return tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+
+    streamed = peak_of(lambda: lc.read_snapshot_from_server(client, 10, "lossless"))
+    held = peak_of(lambda: read_snapshot_with_all_answers_in_memory(client, 10, "lossless"))
+    assert streamed < held / 3
+    # The bound that the page-by-page read keeps: one page of 1,000 answers of about 4 KiB, with its answers by id.
+    assert streamed < 20 * 1024 * 1024
+
+
+def test_the_read_sends_one_list_request_for_each_page_and_one_request_for_each_batch_of_50_ids():
+    client, server = make_paged_client(120)
+    lc.read_snapshot_from_server(client, 10, "lossless")
+    # Artists: 1 list and 1 batch. Albums: 1 list and 1 batch. Tracks: 1 list and 3 batches (120 ids).
+    assert server.container_calls == 2 + 2 + 4

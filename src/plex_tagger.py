@@ -55,6 +55,48 @@ logger = logging.getLogger(__name__)
 ### Command-line arguments
 ################################################################################
 
+def non_negative_integer(text: str) -> int:
+    """Read a whole number of 0 or more, for an option.
+
+    Args:
+        text: The text of the option
+
+    Returns:
+        The number
+
+    Raises:
+        argparse.ArgumentTypeError: If the text is not a whole number of 0 or more
+    """
+    try:
+        number = int(text)
+    except ValueError:
+        number = -1
+    if number < 0:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a whole number of 0 or more")
+    return number
+
+
+def positive_integer(text: str) -> int:
+    """Read a whole number of 1 or more, for an option.
+
+    Args:
+        text: The text of the option
+
+    Returns:
+        The number
+
+    Raises:
+        argparse.ArgumentTypeError: If the text is not a whole number of 1 or more
+    """
+    try:
+        number = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a whole number") from None
+    if number < 1:
+        raise argparse.ArgumentTypeError(f"{text!r} is not 1 or more")
+    return number
+
+
 def parse_arguments() -> argparse.Namespace:
     """Parse command-line arguments.
 
@@ -155,6 +197,23 @@ def parse_arguments() -> argparse.Namespace:
         "field that is locked, whoever locked it (default: on)",
     )
     parser.add_argument(
+        "--poll-seconds",
+        type=positive_integer,
+        default=30,
+        metavar="N",
+        help="Seconds between two reads of the library while Plex works (default: 30). Use a large value, "
+        "for example 600, on a long production run",
+    )
+    parser.add_argument(
+        "--scan-rounds",
+        type=non_negative_integer,
+        default=3,
+        metavar="N",
+        help="How many times the run may scan again the folders that lack tracks, one folder at a time, when the "
+        "first scan of the library finds fewer tracks than the catalog holds (default: 3). 0: stop at once when "
+        "the scan is short. A run never goes on with a missing track",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Copy the newest databases, read them, and write the report; start no server and change "
@@ -227,6 +286,25 @@ def run_rebuild(context: RunContext, report_path: Path) -> bool:
     finally:
         write_report(context.report, report_path)
 
+def explain_server_error(scratch: ScratchServer) -> None:
+    """Write to the log, as errors, what Plex says about an error of its database, and which index and row are damaged.
+
+    The lines of SQLite in the log of Plex come first, then the check of the library database with the SQLite of Plex
+    (several minutes). Nothing here may hide the error that stopped the run, so a failure of the check is only logged.
+
+    Args:
+        scratch: The test server, which must be running
+    """
+    try:
+        for line in scratch.sqlite_error_lines():
+            logger.error(f"Plex log: {line}")
+        logger.error("Checking the library database for a damaged index (this takes several minutes)")
+        for line in scratch.check_library_database():
+            logger.error(f"Plex SQLite check: {line}")
+    except Exception as e:
+        logger.error(f"The check of the library database could not run: {e}")
+
+
 def run_on_scratch_server(context: RunContext, scratch: ScratchServer, report_path: Path, finished_dir: Path) -> bool:
     """Run the rebuild on the test server, and write the finished databases.
 
@@ -246,17 +324,24 @@ def run_on_scratch_server(context: RunContext, scratch: ScratchServer, report_pa
         True if no step failed and the finished databases are written
     """
     remove_finished_databases(finished_dir)
-    scratch.stop()
+    # The databases of the server are replaced next, so files that a killed server left do not matter.
+    scratch.stop(require_clean=False)
     try:
         scratch.load_databases({label: context.paths[label] for label in DATABASE_FILES})
         scratch.start_and_wait()
         context.client = scratch.client
         context.scratch = scratch
+        # The scan step checks these before it scans a library again.
+        context.state["machine_identifier"] = scratch.settings.machine_identifier
+        context.state["server_started_at"] = scratch.started_at()
         succeeded = run_rebuild(context, report_path)
-    except BaseException:
+    except BaseException as error:
+        # A 500 of Plex can come from a damaged index of the database. Say which index and which row, while the server runs.
+        if isinstance(error, PlexServerError) and error.status_code == 500:
+            explain_server_error(scratch)
         # Leave no server running on a half-finished run. Keep the first error.
         try:
-            scratch.stop()
+            scratch.stop(require_clean=False)
         except Exception as e:
             logger.error(f"The test server could not be stopped: {e}")
         raise

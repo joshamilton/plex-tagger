@@ -48,6 +48,8 @@ TRIGGER_COUNT = 8
 GUID_PATTERN = "com.plexapp.agents.none://%"
 
 ALBUM_GUID = "com.plexapp.agents.none://{album_id}?lang=xn"
+PLACEHOLDER_GUID = "local://%"
+DUPLICATE_GUID_LIMIT = 10
 TRACK_GUID_PREFIX = re.compile(r"^(com\.plexapp\.agents\.none://)\d+(/.*)$")
 
 # The number of ticks that a bar gets from the delete step (one for each statement of delete_rows) and from the
@@ -250,6 +252,112 @@ def plan_separations(connection: sqlite3.Connection, section: int, library: str)
     return separations
 
 ################################################################################
+### Placeholder guids
+################################################################################
+
+def repair_placeholder_guids(connection: sqlite3.Connection, sections: list[int]) -> int:
+    """Give every item that still has a placeholder guid (local://<row id>) its final guid, in one transaction.
+
+    A scan gives a new item a placeholder. The music agent replaces it when it updates the album, and a track that
+    the scanner adds after that update keeps its placeholder (seen on a library with box sets). The final guids are
+    (tested on a copy, all other items of the library follow them):
+
+    - track: com.plexapp.agents.none://<album row>/<disc, or -1 when it has none>/<track number>?lang=<language>
+    - album and artist: com.plexapp.agents.none://<row>?lang=<language>
+
+    The language is the language of the library section. No trigger fires for a change of guid.
+
+    Args:
+        connection: A connection to the library database (not inside a transaction)
+        sections: The Plex section ids to repair
+
+    Returns:
+        The number of rows repaired (0 when no row has a placeholder)
+
+    Raises:
+        ValueError: If a placeholder track has no track number, or a section has no language, or a repaired guid
+            is not unique. The transaction is rolled back.
+    """
+    connection.execute("BEGIN")
+    try:
+        repaired = 0
+        for section in sections:
+            row = connection.execute("SELECT language FROM library_sections WHERE id = ?", (section,)).fetchone()
+            if row is None or not row[0]:
+                raise ValueError(f"Section {section} has no language in library_sections")
+            language = row[0]
+            no_number = connection.execute(
+                "SELECT id FROM metadata_items WHERE library_section_id = ? AND metadata_type = ? AND guid LIKE ? "
+                "AND \"index\" IS NULL LIMIT 1", (section, TRACK_TYPE, PLACEHOLDER_GUID),
+            ).fetchone()
+            if no_number is not None:
+                raise ValueError(f"Track {no_number[0]} has a placeholder guid and no track number, so its guid cannot be made")
+            repaired += connection.execute(
+                "UPDATE metadata_items SET guid = 'com.plexapp.agents.none://' || parent_id || '/' || "
+                "COALESCE(absolute_index, -1) || '/' || \"index\" || '?lang=' || ? "
+                "WHERE library_section_id = ? AND metadata_type = ? AND guid LIKE ?",
+                (language, section, TRACK_TYPE, PLACEHOLDER_GUID),
+            ).rowcount
+            repaired += connection.execute(
+                "UPDATE metadata_items SET guid = 'com.plexapp.agents.none://' || id || '?lang=' || ? "
+                "WHERE library_section_id = ? AND metadata_type IN (8, 9) AND guid LIKE ?",
+                (language, section, PLACEHOLDER_GUID),
+            ).rowcount
+        if repaired:
+            check_unique_track_guids(connection, sections)
+        connection.execute("COMMIT")
+        return repaired
+    except BaseException:
+        connection.execute("ROLLBACK")
+        raise
+
+
+def count_placeholder_guids(connection: sqlite3.Connection, sections: list[int]) -> int:
+    """Count the artists, albums, and tracks of sections that still have a placeholder guid.
+
+    Args:
+        connection: A connection to the library database
+        sections: The Plex section ids
+
+    Returns:
+        The number of rows
+    """
+    return connection.execute(
+        f"SELECT COUNT(*) FROM metadata_items WHERE library_section_id IN ({marks(sections)}) "
+        f"AND metadata_type IN (8, 9, 10) AND guid LIKE ?", (*sections, PLACEHOLDER_GUID),
+    ).fetchone()[0]
+
+
+def read_track_paths(library_path: Path, section: int, library: str) -> set[str]:
+    """Read the paths of the tracks of a section from a database file of a stopped server (read only).
+
+    Args:
+        library_path: The library database file of the test server. The server must be stopped, so that the file is complete.
+        section: The Plex section id
+        library: "lossless" or "lossy"
+
+    Returns:
+        The paths of the files below the library folder, as NFC text. A file outside the library folder is left out.
+    """
+    connection = sqlite3.connect(f"file:{library_path}?mode=ro&immutable=1", uri=True)
+    try:
+        rows = connection.execute(
+            "SELECT mp.file FROM metadata_items t JOIN media_items mi ON mi.metadata_item_id = t.id "
+            "JOIN media_parts mp ON mp.media_item_id = mi.id "
+            "WHERE t.library_section_id = ? AND t.metadata_type = ? AND t.deleted_at IS NULL AND mp.deleted_at IS NULL",
+            (section, TRACK_TYPE),
+        ).fetchall()
+    finally:
+        connection.close()
+    paths = set()
+    for (file,) in rows:
+        try:
+            paths.add(relative_path(file, library))
+        except ValueError:
+            continue
+    return paths
+
+################################################################################
 ### Edit functions
 ################################################################################
 
@@ -305,7 +413,9 @@ def create_album_row(connection: sqlite3.Connection, template_id: int) -> int:
 def move_track(connection: sqlite3.Connection, track_id: int, album_id: int) -> None:
     """Move a track to another album row. The album id in the guid of the track is replaced.
 
-    No trigger fires for a change of parent_id and guid (tested).
+    No trigger fires for a change of parent_id and guid (tested). The guid may clash with the guid of another
+    track for a while, until that track moves too, so the check for duplicate guids is made once at the end of
+    separate_albums (check_unique_track_guids).
 
     Args:
         connection: A connection to the library database, inside a transaction
@@ -313,17 +423,39 @@ def move_track(connection: sqlite3.Connection, track_id: int, album_id: int) -> 
         album_id: The album row that gets the track
 
     Raises:
-        ValueError: If the track has no guid of the known form, or the new guid already exists
+        ValueError: If the track has no guid of the known form
     """
     row = connection.execute("SELECT guid FROM metadata_items WHERE id = ?", (track_id,)).fetchone()
     match = TRACK_GUID_PREFIX.match(row[0] or "") if row else None
     if match is None:
         raise ValueError(f"Track {track_id} has no guid of the form <prefix>://<album id>/<disc>/<number>")
     guid = f"{match.group(1)}{album_id}{match.group(2)}"
-    taken = connection.execute("SELECT id FROM metadata_items WHERE guid = ? AND id <> ?", (guid, track_id)).fetchone()
-    if taken is not None:
-        raise ValueError(f"The new guid of track {track_id} is already the guid of row {taken[0]}: {guid}")
     connection.execute("UPDATE metadata_items SET parent_id = ?, guid = ? WHERE id = ?", (album_id, guid, track_id))
+
+
+def check_unique_track_guids(connection: sqlite3.Connection, sections: list[int]) -> None:
+    """Stop when two tracks of the same section have the same guid.
+
+    Args:
+        connection: A connection to the library database
+        sections: The Plex section ids to check
+
+    Raises:
+        ValueError: If a guid is held by more than one track. The message names up to DUPLICATE_GUID_LIMIT guids,
+            each with its track rows.
+    """
+    rows = connection.execute(
+        f"SELECT library_section_id, guid, GROUP_CONCAT(id) FROM metadata_items "
+        f"WHERE metadata_type = ? AND library_section_id IN ({marks(sections)}) "
+        f"GROUP BY library_section_id, guid HAVING COUNT(*) > 1 ORDER BY library_section_id, guid LIMIT ?",
+        (TRACK_TYPE, *sections, DUPLICATE_GUID_LIMIT),
+    ).fetchall()
+    if rows:
+        listed = "; ".join(f"{guid} (tracks {ids})" for _, guid, ids in rows)
+        raise ValueError(
+            f"At least {len(rows)} track guid(s) are held by more than one track (the first {DUPLICATE_GUID_LIMIT} "
+            f"are listed): {listed}"
+        )
 
 
 def separate_albums(
@@ -331,13 +463,17 @@ def separate_albums(
 ) -> None:
     """Carry out the separations in one transaction. The numbers of the new rows are written into the records.
 
+    After the last move, no two tracks of a section may have the same guid. A clash while the moves run is allowed,
+    because it ends when the other track moves too.
+
     Args:
         connection: A connection to the library database
         separations: The result of plan_separations for each selected section
         progress: A function that is called with 1 after each separation (default: none)
 
     Raises:
-        Exception: Any error rolls the transaction back and is raised again
+        Exception: Any error, also two tracks with the same guid at the end, rolls the transaction back and is
+            raised again
     """
     connection.execute("BEGIN")
     try:
@@ -358,6 +494,7 @@ def separate_albums(
             )
             if progress is not None:
                 progress(1)
+        check_unique_track_guids(connection, sorted({separation.section for separation in separations}))
         connection.execute("COMMIT")
     except BaseException:
         connection.execute("ROLLBACK")

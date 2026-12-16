@@ -46,6 +46,8 @@ Options:
 - `--extra-folders-file FILE` - YAML file with the folders that Plex's own scan skips because their names start with a dot (default: `config/extra-library-folders.yml`).
 - `--test-server-dir DIR` - Folder location of the test server on the NAS. Not used with `--dry-run`.
 - `--locks {on,off}` - `on` (default): lock every field that the utility sets or clears, so that a later scan or edit cannot change it. `off`: lock no field, and unlock every field that is locked, whoever locked it. It is all fields or none.
+- `--poll-seconds N` - A whole number of 1 or more: the seconds between two reads of the library while Plex works (default: 30). Use a large value, on a long production run
+- `--scan-rounds N` - A whole number of 0 or more (default: 3). When the first scan of the library finds fewer tracks than the catalog holds, the run scans the folders that lack tracks again, one folder at a time, in at most N rounds.
 - `--dry-run` - Copy the databases, write the report, and change nothing.
 - `--test-set FILE` - Work on a test library that the utility makes on the test server from the folders in a YAML file (see Testing), instead of on the real library.
 - `--keep-test-library` - With `--test-set`: leave the test library on the test server, so that I can look at it in the web interface. The run also writes the finished databases, which then hold the test library: I never copy them into production.
@@ -83,6 +85,7 @@ The kinds of change (`item_type`) are in this order:
 - `artist_title`, `album_title` - artist rows and album rows that are renamed to the name or title of the catalog. A dry run cannot count them.
 - `merge_artist` - artist rows that are merged into another artist row of the same name (after the renames). A dry run cannot count them.
 - `merge_album` - album rows merged into another row of the same folder. A dry run cannot count them.
+- `repair_guid` - artists, albums, and tracks that still had a temporary guid (`local://`), which Plex gives to a new item until its agent has updated it
 - `separate_album` - album rows that hold more than one album folder and are separated. In a dry run the count is the most that a scan can mix, predicted from the catalog.
 - `track_title`, `track_number`, `track_disc` - tracks whose title, track number, or disc number is set from the catalog (a track without a disc number gets no disc). A dry run cannot count them.
 - `track_artist`, `track_date`, `track_genres`, `album_date`, `album_genres`, `artist_genres` - items that are set from the tags of the catalog
@@ -91,7 +94,7 @@ The kinds of change (`item_type`) are in this order:
 - `lock` - the items that were locked. It is written with `--locks on`. A dry run cannot count them.
 - `unlock` - the items that held a locked field and were unlocked. It is written with `--locks off`. A dry run cannot count them.
 - `delete_blobs`, `delete_media`, `delete_play_queue_items`, `delete_play_queues`, `delete_settings`, `delete_taggings`, and `delete_views` - the rows that the SQL step deletes
-- `dot_folder`, `missing_track`, and `skipped_track` - discrepancies between the files and the catalog that the run reports and does not change. They are written only when the count is above 0.
+- `dot_folder`, `missing_track`, and `skipped_track` - discrepancies between the files and the catalog that the run reports and does not change. They are written only when the count is above 0. The row of `missing_track` shows the first 20 paths. All of them are in `plex_tagger_missing_tracks.csv` in `--output-dir`.
 - `check_<name>` - a difference between Plex and the catalog after the changes. A row is written only when its count is above 0. A failed check fails the run.
 - `check_finished` - the check of the finished databases. It is always written: `planned` in a dry run, `applied` or `failed` in a run, and `skipped` in a run with `--test-set` and without `--keep-test-library`, which writes no finished databases.
 
@@ -105,7 +108,7 @@ The kinds of change (`item_type`) are in this order:
         - the music-tagger catalog of the library (`catalog.db` in the folder `--dir`)
     2.2. Compares the working copies with the catalog, to identify all items requiring changes. With `--dry-run` the run ends here: it writes the report and starts no server.
     2.3. Stops the test server, puts the copies of the databases into it, and starts the test server.
-    2.4. Empties the library and has Plex scan it again.
+    2.4. Empties the library and has Plex scan it again. Takes hours. If the scan finds fewer tracks than the catalog holds, scans the folders that lack tracks again (see `--scan-rounds`). If tracks are still missing, the run stops and lists them in `plex_tagger_missing_tracks.csv`.
     2.5. Matches each scanned track to its catalog row.
     2.6. Renames the artist rows and album rows whose name or title differs from the catalog, merges the artist rows that then have one name, and merges album rows that hold one album folder.
     2.7. Stops the test server, and uses SQL on a copy of its databases: separates album rows that hold more than one album folder, and deletes the play state of the music and every row that points at an item that no longer exists. The step runs on every run. It puts the checked copies back and starts the test server.
@@ -150,6 +153,7 @@ python src/plex_tagger.py \
   --data-dir data/plex_db \
   --catalog-dir data/catalogs \
   --test-server-dir /Volumes/docker/plex-test \
+  --poll-seconds 600 \
   --log-level INFO
 
 # Second run: the Lossy library, from the finished databases of the first run.
@@ -161,6 +165,7 @@ python src/plex_tagger.py \
   --data-dir data/plex_db \
   --catalog-dir data/catalogs \
   --test-server-dir /Volumes/docker/plex-test \
+  --poll-seconds 600 \
   --log-level INFO
 ```
 
@@ -241,7 +246,8 @@ python src/plex_tagger.py \
   --library lossy \
   --plex-library-db /music/Lossless/com.plexapp.plugins.library.db \
   --plex-blobs-db /music/Lossless/com.plexapp.plugins.library.blobs.db \
-  --test-server-dir /volume1/docker/plex-test
+  --test-server-dir /volume1/docker/plex-test \
+  --poll-seconds 600
 ```
 
 I keep the two live runs in `monthly_plex.sh`, next to `monthly_music.sh` on the music share. It stops at the first failure. Start it in the terminal of the attached window, after `monthly_music.sh`:
@@ -317,7 +323,7 @@ The other tags that Plex stores on an artist must be empty. The utility empties 
 
 The utility works on the test server. The libraries keep their section ids, names, and settings, and the other libraries are not touched.
 
-1. Empties the library of the run and has Plex scan it again. Everything the scan wrote is set from the catalog in the next steps.
+1. Empties the library of the run and has Plex scan it again. Everything the scan wrote is set from the catalog in the next steps. Can run multiple scans, because one scan of a very large library can end early.
 
 2. Matches each scanned track to its catalog row by the path of the file, and reports a track or a catalog row without a partner (`missing_track`).
 
@@ -325,7 +331,7 @@ The utility works on the test server. The libraries keep their section ids, name
 
 4. Merges album rows that hold only one album folder into the row with the lowest id.
 
-5. Plex's scanner can sometimes put two folders of one artist with the same `ALBUM` tag into one row. No API call can undo that, I must use SQL. The utility stops the test server, moves the tracks to their own rows on a copy of the library database, checks the copy, and starts the server on it. Nothing is changed when a check fails.
+5. Plex's scanner can sometimes put two folders of one artist with the same `ALBUM` tag into one row. No API call can undo that, I must use SQL. The utility stops the test server, gives every item that still has a temporary guid (`local://`) its final guid, moves the tracks to their own rows on a copy of the library database, checks that no two tracks of a library have the same guid, checks the copy, and starts the server on it. Nothing is changed when a check fails.
 
 6. Fixes what the scan leaves wrong or empty, and with `--locks on` locks each field. With `--locks off` it locks nothing, and as its last calls it unlocks every field that it finds locked. The utility reads each library first and fixes only rows that differ: 
  - the title, the track number, and the disc number of each track (`TITLE`, `TRACKNUMBER`, and `DISCNUMBER`, through the Plex API in batches of 100 tracks with one value; no disc number clears the disc)

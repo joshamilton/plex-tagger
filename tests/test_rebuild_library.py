@@ -8,10 +8,14 @@
 ### on small files here and in test_plex_sql.py. No test uses a Plex server.
 ################################################################################
 
+import contextlib
 import shutil
 import sqlite3
+import time
 from pathlib import Path
 from types import SimpleNamespace
+
+import sys
 
 import pytest
 
@@ -116,6 +120,9 @@ def make_context(tmp_path, tracks=None, extras_text="lossless: []\nlossy: []\n",
         extra_folders_file=write_text(tmp_path / "extra.yml", extras_text),
         test_set=write_text(tmp_path / "set.yml", test_set_text) if test_set_text else None,
         keep_test_library=False,
+        poll_seconds=30,
+        scan_rounds=3,
+        output_dir=tmp_path,
         data_dir=tmp_path / "data",
         **options,
     )
@@ -145,6 +152,7 @@ class FakeClient:
         self.new_section = 25
         self.delete_polls: list = []
         self.item_counts: dict[int, int] = {}
+        self.machine_identifier = "id1"
 
     def find_section(self, section):
         self.calls.append(("find_section", section))
@@ -165,7 +173,7 @@ class FakeClient:
         self.calls.append(("create_music_section", name, tuple(folders)))
         return self.new_section
 
-    def set_section_folders(self, section, folders):
+    def set_section_folders(self, section, folders, timeout=None):
         self.calls.append(("set_section_folders", section, tuple(folders)))
 
     def scan_section(self, section):
@@ -190,6 +198,15 @@ class FakeClient:
     def section_is_refreshing(self, section):
         return False
 
+    def scan_folder(self, section, folder):
+        self.calls.append(("scan_folder", section, folder))
+
+    def get_machine_identifier(self):
+        return self.machine_identifier
+
+    def count_analyzed_tracks(self, section):
+        return 0
+
 
 class FakeScratch:
     """A stand-in for the test server that records every call in the list calls.
@@ -206,12 +223,18 @@ class FakeScratch:
         self.client = FakeClient(self.calls)
         self.sources = sources or {}
         self.keep = keep
+        self.database_dir = Path("/nowhere")
+        self.started = "t1"
+        self.start_times: list[str] = []
 
     def make_empty_folder(self):
         self.calls.append(("make_empty_folder",))
         return "/tmp/emptyloc"
 
-    def stop(self):
+    def soft_delete_counter(self):
+        return None
+
+    def stop(self, require_clean=True):
         self.calls.append(("stop",))
 
     def fetch_database(self, label, dest):
@@ -230,6 +253,16 @@ class FakeScratch:
 
     def start_and_wait(self):
         self.calls.append(("start_and_wait",))
+
+    def stop_container(self, require_clean=True, progress=None):
+        self.calls.append(("stop_container", require_clean))
+        return True
+
+    def start_container(self, progress=None):
+        self.calls.append(("start_container",))
+
+    def started_at(self):
+        return self.start_times.pop(0) if self.start_times else self.started
 
 
 def row_of(changes, name):
@@ -322,7 +355,7 @@ def test_the_rows_are_in_the_order_of_the_report(tmp_path):
     names = [change.item_type for change in rl.find_changes(make_context(tmp_path))]
     assert names[:10] == [
         "rescan_track", "rescan_album", "rescan_artist", "artist_title", "album_title", "merge_artist", "merge_album",
-        "separate_album", "track_title", "track_number",
+        "repair_guid", "separate_album", "track_title",
     ]
     assert names.index("track_disc") < names.index("track_artist") < names.index("track_date")
     assert names.index("track_date") < names.index("clear_summary") < names.index("lock") < names.index("delete_views")
@@ -462,15 +495,84 @@ def test_counts_that_keep_changing_are_an_error(ticker, monkeypatch):
     with pytest.raises(PlexServerError, match="did not settle"):
         rl.wait_for_stable_counts(None, 10, "test")
 
+def failing_then(values, failures, status=None):
+    """A function that raises PlexServerError the first times (with the status), and then gives the values."""
+    state = {"calls": 0}
+    after = scripted(values)
+
+    def read(*arguments, **keywords):
+        state["calls"] += 1
+        if state["calls"] <= failures:
+            raise PlexServerError("no answer in 30 seconds", status)
+        return after()
+
+    return read
+
+
+def test_polls_that_fail_are_skipped_and_do_not_count_as_quiet(ticker, monkeypatch):
+    client = SimpleNamespace(section_is_refreshing=lambda section: False, scan_section=pytest.fail)
+    monkeypatch.setattr(rl, "read_counts", failing_then([(1, 1, 1)], failures=2))
+    rl.wait_for_scan(client, 10, "test")
+    # Two failed polls (30 s each), then three quiet polls (30 s apart).
+    assert ticker.now == rl.FIRST_WAIT_SECONDS + 2 * rl.RETRY_SECONDS + 2 * rl.QUIET_POLL_SECONDS
+
+
+def test_polls_that_fail_do_not_end_the_wait_for_an_empty_library(ticker, monkeypatch):
+    monkeypatch.setattr(rl, "read_counts", failing_then([(0, 0, 0)], failures=3))
+    rl.wait_for_empty(None, 10, "test")
+    assert ticker.now == 3 * rl.RETRY_SECONDS + rl.ZERO_STABLE_SECONDS
+
+
+def test_polls_that_fail_do_not_end_the_wait_for_stable_counts(ticker, monkeypatch):
+    monkeypatch.setattr(rl, "read_counts", failing_then([(1, 1, 1)], failures=2))
+    assert rl.wait_for_stable_counts(None, 10, "test") == (1, 1, 1)
+    assert ticker.now == 2 * rl.RETRY_SECONDS + rl.COUNT_STABLE_SECONDS
+
+
+def test_polls_that_fail_for_too_long_stop_the_wait(ticker, monkeypatch):
+    monkeypatch.setattr(rl, "read_counts", failing_then([(1, 1, 1)], failures=10 ** 6))
+    with pytest.raises(PlexServerError, match="no answer"):
+        rl.wait_for_empty(None, 10, "test")
+    assert rl.POLL_FAILURE_SECONDS <= ticker.now <= rl.POLL_FAILURE_SECONDS + rl.RETRY_SECONDS
+
+
+def test_an_error_status_of_a_poll_stops_the_wait_at_once(ticker, monkeypatch):
+    monkeypatch.setattr(rl, "read_counts", failing_then([(1, 1, 1)], failures=1, status=404))
+    with pytest.raises(PlexServerError):
+        rl.wait_for_empty(None, 10, "test")
+    assert ticker.now == 0
+
+
+def test_a_poll_that_is_answered_with_503_is_tried_again(ticker, monkeypatch):
+    monkeypatch.setattr(rl, "read_counts", failing_then([(0, 0, 0)], failures=1, status=503))
+    rl.wait_for_empty(None, 10, "test")
+
+
+def test_a_long_poll_interval_is_used_while_the_library_scans_and_a_short_one_after(ticker, monkeypatch):
+    client = SimpleNamespace(section_is_refreshing=scripted([True, True, False]), scan_section=pytest.fail)
+    monkeypatch.setattr(rl, "read_counts", lambda client, section: (1, 1, 1))
+    rl.wait_for_scan(client, 10, "test", poll_seconds=600)
+    assert ticker.now == rl.FIRST_WAIT_SECONDS + 2 * 600 + 2 * rl.QUIET_POLL_SECONDS
+
+
+def test_a_long_poll_interval_is_used_while_the_library_holds_items_and_a_short_one_when_it_is_empty(ticker, monkeypatch):
+    monkeypatch.setattr(rl, "read_counts", scripted([(1, 1, 1), (0, 0, 0)]))
+    rl.wait_for_empty(None, 10, "test", poll_seconds=600)
+    assert ticker.now == 600 + rl.ZERO_STABLE_SECONDS
+
+
 ################################################################################
 ### The empty step, the scan step, and the test library
 ################################################################################
 
 def waits_that_record(monkeypatch, calls, counts=(2, 41, 711)):
     """Replace the waits by functions that record that they were called."""
-    monkeypatch.setattr(rl, "wait_for_scan", lambda client, section, what, expect_items=True, bar=None: calls.append(("wait_for_scan", expect_items)))
-    monkeypatch.setattr(rl, "wait_for_empty", lambda client, section, what, bar=None: calls.append(("wait_for_empty",)))
-    monkeypatch.setattr(rl, "wait_for_stable_counts", lambda client, section, what, bar=None: calls.append(("wait_for_stable_counts",)) or counts)
+    monkeypatch.setattr(
+        rl, "wait_for_scan",
+        lambda client, section, what, expect_items=True, bar=None, poll_seconds=30, count_analyzed=None, quiet_poll_seconds=30, analysis_in_note=False: calls.append(("wait_for_scan", expect_items, what)),
+    )
+    monkeypatch.setattr(rl, "wait_for_empty", lambda client, section, what, bar=None, poll_seconds=30: calls.append(("wait_for_empty",)))
+    monkeypatch.setattr(rl, "wait_for_stable_counts", lambda client, section, what, bar=None, poll_seconds=30: calls.append(("wait_for_stable_counts",)) or counts)
 
 
 def test_a_library_is_emptied_by_pointing_it_at_an_empty_folder_and_emptying_the_trash(tmp_path, monkeypatch):
@@ -482,8 +584,65 @@ def test_a_library_is_emptied_by_pointing_it_at_an_empty_folder_and_emptying_the
     assert folders == ["/a", "/b"]
     assert scratch.calls == [
         ("find_section", 10), ("make_empty_folder",), ("set_section_folders", 10, ("/tmp/emptyloc",)),
-        ("wait_for_scan", False), ("empty_trash", 10), ("wait_for_empty",),
+        ("wait_for_scan", False, "the lossless library (empty folder)"), ("empty_trash", 10), ("wait_for_empty",),
     ]
+
+
+class SlowFolderClient:
+    """A client whose call that sets the folders runs for a few polls, then returns, or raises the given error."""
+
+    def __init__(self, seconds=0.3, error=None):
+        self.seconds, self.error, self.received = seconds, error, None
+
+    def set_section_folders(self, section, folders, timeout=None):
+        time.sleep(self.seconds)
+        self.received = (section, tuple(folders), timeout)
+        if self.error is not None:
+            raise self.error
+
+
+def test_the_call_that_sets_the_folders_is_waited_for_with_the_long_timeout_and_the_bar_is_set_at_each_poll(monkeypatch):
+    client = SlowFolderClient()
+    polls = []
+    rl.set_folders_and_wait(client, 10, ["/x"], "lossless", on_poll=lambda: polls.append(1), poll_seconds=0.05)
+    assert client.received == (10, ("/x",), rl.EMPTY_TIMEOUT_SECONDS)
+    assert len(polls) >= 2
+
+
+def test_an_error_status_of_the_call_that_sets_the_folders_is_raised(monkeypatch):
+    client = SlowFolderClient(error=PlexServerError("PUT failed: 400", 400))
+    with pytest.raises(PlexServerError, match="400"):
+        rl.set_folders_and_wait(client, 10, ["/x"], "lossless", poll_seconds=0.05)
+
+
+def test_a_call_that_sets_the_folders_and_gets_no_answer_is_a_warning_and_the_waits_decide(monkeypatch, caplog):
+    client = SlowFolderClient(error=PlexServerError("PUT failed: no answer", None))
+    rl.set_folders_and_wait(client, 10, ["/x"], "lossless", poll_seconds=0.05)
+    assert "got no answer" in caplog.text
+
+
+def test_a_count_that_fails_during_the_call_is_logged_and_ignored(monkeypatch, caplog):
+    caplog.set_level("INFO")
+
+    def failing():
+        raise PlexServerError("busy", None)
+
+    rl.set_folders_and_wait(SlowFolderClient(), 10, ["/x"], "lossless", on_poll=failing, poll_seconds=0.05)
+    assert "a count failed" in caplog.text
+
+
+def test_the_poll_seconds_of_the_run_reach_every_wait_of_the_empty_and_scan_steps(tmp_path, monkeypatch):
+    scratch = FakeScratch()
+    seen = []
+    monkeypatch.setattr(rl, "wait_for_scan", lambda client, section, what, expect_items=True, bar=None, poll_seconds=None, count_analyzed=None: seen.append(poll_seconds))
+    monkeypatch.setattr(rl, "wait_for_empty", lambda client, section, what, bar=None, poll_seconds=None: seen.append(poll_seconds))
+    monkeypatch.setattr(rl, "wait_for_stable_counts", lambda client, section, what, bar=None, poll_seconds=None: seen.append(poll_seconds) or (1, 1, 5))
+    context = make_context(tmp_path)
+    context.args.poll_seconds = 600
+    context.scratch, context.client = scratch, scratch.client
+    rl.empty_library(context, make_target())
+    rl.scan_library(context, make_target(), ["/a"])
+    assert seen == [600] * 4
 
 
 def test_a_library_that_the_server_does_not_have_is_an_error(tmp_path):
@@ -1263,3 +1422,446 @@ def test_the_final_check_with_locks_off_fails_when_a_lock_remains(tmp_path, monk
     context.client = FakeClient()
     rows, _ = rl.check_library(context, make_target())
     assert {row.item_type: row.status for row in rows}["check_second_plan"] == "failed"
+
+
+class AnalysisBar:
+    """A bar that keeps what the wait sets: its total, its text, and the numbers it was set to."""
+
+    def __init__(self, total):
+        self.total = total
+        self.desc = "Step 12 of 40  Scanning the lossy library "
+        self.n = 0
+        self.seen = []
+
+    def reset(self, total=None):
+        self.total, self.n = total, 0
+        self.seen.append("reset")
+
+    def set_description_str(self, text):
+        self.desc = text
+
+    def refresh(self):
+        self.seen.append(self.n)
+
+
+def test_the_analysis_after_a_scan_gets_its_own_progress_in_the_bar_and_the_log(ticker, monkeypatch, caplog):
+    bar = AnalysisBar(100)
+    client = SimpleNamespace(section_is_refreshing=scripted([True] * 5 + [False]), scan_section=pytest.fail)
+    monkeypatch.setattr(rl, "read_counts", scripted([(1, 1, 60), (1, 1, 100), (1, 1, 100), (1, 1, 100), (1, 1, 100), (1, 1, 100)]))
+    analyzed = scripted([0, 30, 100])
+    with caplog.at_level("INFO"):
+        rl.wait_for_scan(client, 10, "test", bar=bar, poll_seconds=30, count_analyzed=analyzed)
+    # The scan is seen at 60 and 100 tracks. The track count is the same at the third poll, so the bar starts again.
+    assert bar.seen[:3] == [60, 100, "reset"] and bar.total == 100
+    assert "Analyzing the lossy library" in bar.desc
+    lines = [record.getMessage() for record in caplog.records]
+    assert "test: scanning; 1 artists, 1 albums, 60 tracks" in lines
+    assert "test: analyzing; 0 of 100 tracks (0%), no rate yet" in lines
+    assert any(line.startswith("test: analyzing; 30 of 100 tracks (30%), 1.0 per second, about 1 minute left") for line in lines)
+    assert any("all tracks are analyzed; waiting for Plex to finish" in line for line in lines)
+
+
+def test_each_poll_of_a_scan_logs_the_write_ahead_log_of_a_client_with_a_database_file(ticker, monkeypatch, caplog, tmp_path):
+    (tmp_path / "library.db-wal").write_bytes(b"x" * 3 * 1024 * 1024)
+    client = SimpleNamespace(
+        section_is_refreshing=scripted([True, False, False, False]), scan_section=pytest.fail,
+        database_file=tmp_path / "library.db",
+    )
+    monkeypatch.setattr(rl, "read_counts", lambda client, section: (1, 1, 5))
+    with caplog.at_level("INFO"):
+        rl.wait_for_scan(client, 10, "test")
+    lines = [record.getMessage() for record in caplog.records]
+    assert "test: scanning; 1 artists, 1 albums, 5 tracks; write-ahead log 3 MiB" in lines
+    assert "test: quiet; 1 artists, 1 albums, 5 tracks; write-ahead log 3 MiB" in lines
+
+
+def test_a_scan_without_a_count_of_analyzed_tracks_never_asks_for_one(ticker, monkeypatch):
+    client = SimpleNamespace(section_is_refreshing=scripted([True, True, False]), scan_section=pytest.fail)
+    monkeypatch.setattr(rl, "read_counts", lambda client, section: (1, 1, 1))
+    rl.wait_for_scan(client, 10, "test")
+
+
+def test_the_time_left_of_the_analysis_is_written_in_minutes():
+    clock = rl.ProgressClock(total=1000, first_done=0, started_at=0)
+    assert clock.describe(100, 100) == "analyzing; 100 of 1000 tracks (10%), 1.0 per second, about 15 minutes left"
+    assert clock.describe(0, 0) == "analyzing; 0 of 1000 tracks (0%), no rate yet"
+    assert clock.describe(990, 100) == "analyzing; 990 of 1000 tracks (99%), 9.9 per second, about 1 second left"
+    assert clock.describe(900, 100) == "analyzing; 900 of 1000 tracks (90%), 9.0 per second, about 11 seconds left"
+
+
+def test_the_wait_for_stable_counts_writes_a_line_at_its_start_and_at_every_poll(ticker, monkeypatch, caplog):
+    monkeypatch.setattr(rl, "read_counts", scripted([(1, 1, 1), (2, 2, 2)]))
+    with caplog.at_level("INFO"):
+        rl.wait_for_stable_counts(None, 10, "test")
+    lines = [record.getMessage() for record in caplog.records]
+    assert lines[0] == "test: the scan has ended; waiting 300 seconds for the counts to stay the same"
+    assert "starts again" in lines[1]
+    assert lines[2] == "test: settling; the counts are unchanged for 30 of 300 seconds"
+    assert len(lines) == 2 + rl.COUNT_STABLE_SECONDS // rl.QUIET_POLL_SECONDS - 1
+
+
+def test_the_start_of_the_wait_for_stable_counts_is_in_the_log_and_not_on_the_screen(ticker, monkeypatch, capsys, caplog):
+    monkeypatch.setattr(rl, "read_counts", lambda client, section: (1, 1, 1))
+    monkeypatch.setattr(sys.stderr, "isatty", lambda: True)
+    with caplog.at_level("INFO"):
+        rl.wait_for_stable_counts(None, 10, "test")
+    assert "test: the scan has ended; waiting 300 seconds for the counts to stay the same" in caplog.text
+    assert capsys.readouterr().err == ""
+
+
+class CountingLog:
+    """A stand-in for the counter of soft deletes: each update gives the next number, or raises an error."""
+
+    def __init__(self, numbers):
+        self.numbers = list(numbers)
+
+    def update(self):
+        number = self.numbers.pop(0)
+        if isinstance(number, Exception):
+            raise number
+        return number
+
+
+def test_the_soft_delete_sets_the_bar_and_the_log_from_the_log_of_the_test_server(ticker, caplog):
+    bar = AnalysisBar(1000)
+    client = SimpleNamespace(count_items=lambda section, item_type: pytest.fail("the API count is not used"))
+    poll = rl.make_soft_delete_poll(CountingLog([200, 600]), bar, 1000, "lib", client, 10)
+    with caplog.at_level("INFO"):
+        ticker.sleep(100)
+        poll()
+        ticker.sleep(100)
+        poll()
+    assert bar.n == 600
+    lines = [record.getMessage() for record in caplog.records]
+    assert lines[0] == "lib: marking items as deleted; 200 of 1000 items (20%), 2.0 per second, about 7 minutes left"
+    assert lines[1].startswith("lib: marking items as deleted; 600 of 1000 items (60%), 3.0 per second, about 2 minutes left")
+
+
+def test_the_soft_delete_falls_back_to_the_track_count_when_there_is_no_log(ticker):
+    bar = AnalysisBar(10)
+    client = SimpleNamespace(count_items=lambda section, item_type: 7)
+    rl.make_soft_delete_poll(None, bar, 10, "lib", client, 10)()
+    assert bar.n == 3
+
+
+def test_a_log_that_cannot_be_read_is_reported_once_and_the_track_count_takes_over(ticker, caplog):
+    bar = AnalysisBar(10)
+    client = SimpleNamespace(count_items=lambda section, item_type: 8)
+    poll = rl.make_soft_delete_poll(CountingLog([OSError("gone")]), bar, 10, "lib", client, 10)
+    with caplog.at_level("WARNING"):
+        poll()
+        poll()
+    assert bar.n == 2 and caplog.text.count("cannot be read") == 1
+
+
+def test_the_emptying_bar_starts_again_for_the_removal_of_the_trash(tmp_path, monkeypatch):
+    scratch = FakeScratch()
+    scratch.client.item_counts = {10: 50}
+    seen = []
+
+    class StepBar(AnalysisBar):
+        def reset(self, total=None):
+            seen.append(("reset", total, self.desc))
+            super().reset(total)
+
+    bar = StepBar(50)
+    bar.desc = "Step 11 of 40  Emptying the lossless library "
+    monkeypatch.setattr(rl, "step_or_note", contextlib.contextmanager(lambda *a, **k: (yield bar)))
+    waits_that_record(monkeypatch, scratch.calls)
+    context = make_context(tmp_path)
+    context.scratch, context.client = scratch, scratch.client
+    rl.empty_library(context, make_target())
+    assert seen == [("reset", 50, "Step 11 of 40  Emptying the lossless library ")]
+    assert "Removing" in bar.desc
+
+
+def test_the_removal_of_the_trash_logs_the_rate_and_the_time_left(ticker, monkeypatch, caplog):
+    bar = AnalysisBar(1000)
+    monkeypatch.setattr(rl, "read_counts", scripted([(5, 9, 1000), (5, 9, 700), (5, 9, 400), (0, 0, 0)]))
+    with caplog.at_level("INFO"):
+        rl.wait_for_empty(None, 10, "lib", bar=bar)
+    lines = [record.getMessage() for record in caplog.records]
+    assert lines[0] == "lib: removing the trash; 0 of 1000 tracks (0%), no rate yet; 5 artists, 9 albums, 1000 tracks left"
+    assert lines[1] == "lib: removing the trash; 300 of 1000 tracks (30%), 10.0 per second, about 1 minute left; 5 artists, 9 albums, 700 tracks left"
+    assert "all tracks are removed; waiting for Plex to finish; 0 artists, 0 albums, 0 tracks left" in lines[3]
+
+
+################################################################################
+### The scan step: rescan the folders that lack tracks
+################################################################################
+
+PRESENT_ALL_BUT = 2  # the number of catalog tracks that the fake server lacks
+
+
+def rescan_setup(tmp_path, monkeypatch, stable, present, rounds=3):
+    """Make a run on a fake server whose scan finds fewer tracks than the catalog (5 tracks).
+
+    Args:
+        stable: The counts that each wait_for_stable_counts gives, in order
+        present: The set of catalog paths that Plex holds at each read of the stopped server, in order
+        rounds: The value of --scan-rounds
+    """
+    scratch = FakeScratch()
+    scratch.client.item_counts = {ARTIST_TYPE: 1, ALBUM_TYPE: 1, TRACK_TYPE: 3}
+    context = make_context(tmp_path)
+    context.args.scan_rounds = rounds
+    context.scratch, context.client = scratch, scratch.client
+    context.state.update(machine_identifier="id1", server_started_at="t1")
+    stable_answers, present_answers = list(stable), list(present)
+    monkeypatch.setattr(rl, "wait_for_scan", lambda *args, **kwargs: scratch.calls.append(("wait_for_scan",)))
+    monkeypatch.setattr(rl, "wait_for_stable_counts", lambda *args, **kwargs: stable_answers.pop(0))
+    monkeypatch.setattr(plex_sql, "read_track_paths", lambda *args: present_answers.pop(0))
+    return context, scratch
+
+
+def paths_of_target():
+    return sorted(make_target().expected.tracks)
+
+
+def test_a_short_scan_is_scanned_again_for_the_folder_that_lacks_tracks_and_ends_when_none_is_missing(tmp_path, monkeypatch):
+    paths = paths_of_target()
+    context, scratch = rescan_setup(tmp_path, monkeypatch, [(1, 1, 3), (2, 3, 5)], [set(paths[:3])])
+    counts = rl.scan_library(context, make_target(), ["/a", "/b"])
+    assert counts == (2, 3, 5)
+    folder = "/volume1/TheLibrary/Audio/Lossless"
+    assert ("scan_folder", 10, folder) in scratch.calls
+    names = [call[0] for call in scratch.calls]
+    assert names.index("stop_container") < names.index("start_container") < names.index("scan_folder")
+    assert context.client is scratch.client
+
+
+def test_a_complete_scan_makes_no_rescan_and_does_not_stop_the_server(tmp_path, monkeypatch):
+    context, scratch = rescan_setup(tmp_path, monkeypatch, [(2, 3, 5)], [])
+    assert rl.scan_library(context, make_target(), ["/a", "/b"]) == (2, 3, 5)
+    assert not [call for call in scratch.calls if call[0] in ("stop_container", "scan_folder")]
+
+
+def test_a_rescan_that_adds_no_track_stops_the_run(tmp_path, monkeypatch):
+    paths = paths_of_target()
+    context, _ = rescan_setup(tmp_path, monkeypatch, [(1, 1, 3), (1, 1, 3)], [set(paths[:3])])
+    with pytest.raises(PlexServerError, match="the rescan added no track"):
+        rl.scan_library(context, make_target(), ["/a", "/b"])
+
+
+def test_with_zero_rounds_a_short_scan_stops_at_once_and_writes_the_missing_tracks(tmp_path, monkeypatch):
+    paths = paths_of_target()
+    context, scratch = rescan_setup(tmp_path, monkeypatch, [(1, 1, 3)], [set(paths[:3])], rounds=0)
+    with pytest.raises(PlexServerError, match=r"3 of 5 tracks \(2 missing\)"):
+        rl.scan_library(context, make_target(), ["/a", "/b"])
+    assert "scan_folder" not in [call[0] for call in scratch.calls]
+    lines = (tmp_path / rl.MISSING_TRACKS_FILE_NAME).read_text().splitlines()
+    assert lines[0] == "path,reason"
+    assert sorted(line.split(",")[0] for line in lines[1:]) == paths[3:]
+    assert context.state["server_stopped"] is True
+
+
+def test_a_library_that_is_still_short_after_the_rounds_stops_the_run_with_the_folders(tmp_path, monkeypatch):
+    paths = paths_of_target()
+    context, _ = rescan_setup(tmp_path, monkeypatch, [(1, 1, 3), (1, 2, 4)], [set(paths[:3]), set(paths[:4])], rounds=1)
+    with pytest.raises(PlexServerError, match=r"4 of 5 tracks \(1 missing\).*Folders that lack tracks: \(library folder\)"):
+        rl.scan_library(context, make_target(), ["/a", "/b"])
+    assert len((tmp_path / rl.MISSING_TRACKS_FILE_NAME).read_text().splitlines()) == 2
+
+
+def test_no_scan_is_sent_when_the_server_reports_another_identifier(tmp_path, monkeypatch):
+    paths = paths_of_target()
+    context, scratch = rescan_setup(tmp_path, monkeypatch, [(1, 1, 3)], [set(paths[:3])])
+    scratch.client.machine_identifier = "other"
+    with pytest.raises(PlexServerError, match="check 1"):
+        rl.scan_library(context, make_target(), ["/a", "/b"])
+    assert "scan_folder" not in [call[0] for call in scratch.calls]
+
+
+def test_no_scan_is_sent_when_the_container_started_at_another_time(tmp_path, monkeypatch):
+    paths = paths_of_target()
+    context, scratch = rescan_setup(tmp_path, monkeypatch, [(1, 1, 3)], [set(paths[:3])])
+    # The run records "t1" after its own start. Someone else starts the container before the check.
+    scratch.start_times = ["t1", "t2"]
+    with pytest.raises(PlexServerError, match="check 2"):
+        rl.scan_library(context, make_target(), ["/a", "/b"])
+    assert "scan_folder" not in [call[0] for call in scratch.calls]
+
+
+def test_no_scan_is_sent_when_the_folders_of_the_library_are_not_the_ones_of_the_run(tmp_path, monkeypatch):
+    paths = paths_of_target()
+    context, scratch = rescan_setup(tmp_path, monkeypatch, [(1, 1, 3)], [set(paths[:3])])
+    scratch.client.section_answers = [{"Location": [{"path": "/elsewhere"}]}]
+    with pytest.raises(PlexServerError, match="check 3"):
+        rl.scan_library(context, make_target(), ["/a", "/b"])
+
+
+def test_no_scan_is_sent_when_the_counts_are_lower_than_at_the_last_poll(tmp_path, monkeypatch):
+    paths = paths_of_target()
+    context, scratch = rescan_setup(tmp_path, monkeypatch, [(1, 1, 3)], [set(paths[:3])])
+    scratch.client.item_counts = {ARTIST_TYPE: 0, ALBUM_TYPE: 0, TRACK_TYPE: 0}
+    with pytest.raises(PlexServerError, match="check 4"):
+        rl.scan_library(context, make_target(), ["/a", "/b"])
+
+################################################################################
+### The folders of the rescans
+################################################################################
+
+def test_a_folder_with_more_tracks_than_the_batch_is_cut_into_its_sub_folders():
+    paths = ["A/x/1", "A/x/2", "A/y/1", "A/y/2", "A/z", "B/1"]
+    units = rl.split_scan_folder("", paths, 3)
+    assert [(unit.folder, unit.paths) for unit in units] == [
+        ("A", ["A/z"]), ("A/x", ["A/x/1", "A/x/2"]), ("A/y", ["A/y/1", "A/y/2"]), ("B", ["B/1"]),
+    ]
+
+
+def test_a_library_that_fits_in_one_batch_is_one_unit_for_the_whole_library():
+    assert [(unit.folder, len(unit.paths)) for unit in rl.split_scan_folder("", ["A/1", "B/1"], 15000)] == [("", 2)]
+
+
+def test_a_chain_of_single_folders_is_followed_down_to_the_folders_that_fit():
+    paths = [f"A/B/{name}/{number}" for name in "xy" for number in (1, 2)]
+    assert [unit.folder for unit in rl.split_scan_folder("", paths, 2)] == ["A/B/x", "A/B/y"]
+
+
+def test_the_tracks_below_an_extra_folder_belong_to_the_extra_folder_and_not_to_its_parent():
+    expected = SimpleNamespace(tracks={"Rock/a/1": 0, "Rock/a/2": 0, "Rock/.extra/1": 0, "Rock/.extra/2": 0}, skipped={})
+    target = rl.Target("lossless", "x", 10, [LOSSLESS_FOLDER], [f"{LOSSLESS_FOLDER}/Rock/.extra"], [], expected)
+    units = rl.plan_scan_units(target, max_tracks=2)
+    assert [(unit.folder, unit.paths) for unit in units] == [
+        ("", ["Rock/a/1", "Rock/a/2"]), ("Rock/.extra", ["Rock/.extra/1", "Rock/.extra/2"]),
+    ]
+
+
+def target_of_paths(paths, extras=None):
+    expected = SimpleNamespace(tracks={path: 0 for path in paths}, skipped={})
+    return rl.Target("lossless", "the lossless library", 10, [LOSSLESS_FOLDER], extras or [], [], expected)
+
+
+def test_a_library_that_is_cut_into_units_gives_the_unit_folders_with_the_deepest_first():
+    paths = [f"{genre}/{artist}/{number}" for genre in "AB" for artist in "xy" for number in (1, 2)]
+    target = target_of_paths(paths)
+    assert rl.plan_unit_folders(target, [LOSSLESS_FOLDER], max_tracks=4) == [
+        f"{LOSSLESS_FOLDER}/A", f"{LOSSLESS_FOLDER}/B",
+    ]
+    assert rl.plan_unit_folders(target, [LOSSLESS_FOLDER], max_tracks=2) == [
+        f"{LOSSLESS_FOLDER}/A/x", f"{LOSSLESS_FOLDER}/A/y", f"{LOSSLESS_FOLDER}/B/x", f"{LOSSLESS_FOLDER}/B/y",
+    ]
+
+
+def test_a_folder_that_holds_tracks_directly_is_a_unit_after_the_folders_below_it():
+    paths = ["A/direct1", "A/direct2", "A/x/1", "A/y/1", "A/y/2"]
+    folders = rl.plan_unit_folders(target_of_paths(paths), [LOSSLESS_FOLDER], max_tracks=2)
+    assert folders == [f"{LOSSLESS_FOLDER}/A/x", f"{LOSSLESS_FOLDER}/A/y", f"{LOSSLESS_FOLDER}/A"]
+
+
+def test_a_library_that_fits_in_one_batch_is_not_cut_into_units():
+    assert rl.plan_unit_folders(target_of_paths(["A/1", "B/1"]), [LOSSLESS_FOLDER]) == []
+
+
+def test_extra_folders_alone_are_not_units():
+    extras = [f"{LOSSLESS_FOLDER}/Rock/.extra"]
+    target = target_of_paths(["Rock/a/1", "Rock/a/2", "Rock/.extra/1", "Rock/.extra/2"], extras)
+    assert rl.plan_unit_folders(target, [LOSSLESS_FOLDER] + extras, max_tracks=2) == []
+
+
+def test_a_unit_that_lies_in_no_folder_of_the_library_gives_no_units():
+    paths = ["A/x/1", "A/x/2", "A/y/1", "A/y/2"]
+    assert rl.plan_unit_folders(target_of_paths(paths), ["/elsewhere"], max_tracks=2) == []
+
+
+def test_a_folder_below_another_folder_of_the_list_is_dropped():
+    assert rl.keep_outer_folders(["/a/b/c", "/a/b", "/d", "/a/bc"]) == ["/a/b", "/d", "/a/bc"]
+
+
+def test_a_library_in_units_adds_the_folders_one_at_a_time_and_ends_with_the_real_folders(tmp_path, monkeypatch):
+    scratch = FakeScratch()
+    waits_that_record(monkeypatch, scratch.calls)
+    original = rl.plan_scan_units
+    monkeypatch.setattr(rl, "plan_scan_units", lambda target, max_tracks=0: original(target, 2))
+    context = make_context(tmp_path)
+    context.scratch, context.client = scratch, scratch.client
+    target = target_of_paths(["A/x/1", "A/x/2", "A/y/1", "A/y/2", "A/direct"])
+    counts = rl.scan_library(context, target, [LOSSLESS_FOLDER])
+    assert counts == (2, 41, 711)
+    assert [call for call in scratch.calls if call[0] != "wait_for_stable_counts"] == [
+        ("set_section_folders", 10, (f"{LOSSLESS_FOLDER}/A/x",)),
+        ("wait_for_scan", True, f"the lossless library ({LOSSLESS_FOLDER}/A/x)"),
+        ("set_section_folders", 10, (f"{LOSSLESS_FOLDER}/A/x", f"{LOSSLESS_FOLDER}/A/y")),
+        ("wait_for_scan", True, f"the lossless library ({LOSSLESS_FOLDER}/A/y)"),
+        ("set_section_folders", 10, (f"{LOSSLESS_FOLDER}/A",)),
+        ("wait_for_scan", True, f"the lossless library ({LOSSLESS_FOLDER}/A)"),
+        ("set_section_folders", 10, (LOSSLESS_FOLDER,)),
+        ("wait_for_scan", True, "the lossless library"),
+    ]
+
+
+def test_the_write_ahead_log_is_in_the_log_of_a_poll_only_for_a_client_with_a_database_file(tmp_path):
+    database = tmp_path / "library.db"
+    assert rl.describe_write_ahead_log(SimpleNamespace()) == ""
+    assert rl.describe_write_ahead_log(SimpleNamespace(database_file=None)) == ""
+    assert rl.describe_write_ahead_log(SimpleNamespace(database_file=database)) == ""
+    (tmp_path / "library.db-wal").write_bytes(b"x" * 5 * 1024 * 1024)
+    assert rl.describe_write_ahead_log(SimpleNamespace(database_file=database)) == "; write-ahead log 5 MiB"
+
+
+def test_the_batch_is_40000_tracks():
+    assert rl.SCAN_BATCH_TRACKS == 40000
+
+################################################################################
+### The file of the missing tracks
+################################################################################
+
+def test_the_missing_tracks_of_a_finding_go_to_their_own_file_and_the_row_shows_the_first_20(tmp_path):
+    findings = lc.Findings()
+    for number in range(30):
+        findings.add("missing_track", "track", f"Rock/{number:02d}.flac", "not in Plex", "in the catalog")
+    rows = rl.finding_rows(findings, tmp_path)
+    assert len(rows) == 1 and rows[0].count == 30 and rows[0].status == "skipped"
+    assert rows[0].message.count("Rock/") == 20
+    assert "and 10 more" in rows[0].message and rl.MISSING_TRACKS_FILE_NAME in rows[0].message
+    assert len((tmp_path / rl.MISSING_TRACKS_FILE_NAME).read_text().splitlines()) == 31
+
+
+def test_without_an_output_folder_every_example_is_in_the_row():
+    findings = lc.Findings()
+    for number in range(30):
+        findings.add("missing_track", "track", f"Rock/{number:02d}.flac", "not in Plex", "in the catalog")
+    assert rl.finding_rows(findings)[0].message.count("Rock/") == 30
+
+
+def test_the_units_of_a_scan_show_the_analysis_as_a_note_and_the_last_wait_as_a_bar(tmp_path, monkeypatch):
+    seen = []
+    scratch = FakeScratch()
+    waits_that_record(monkeypatch, scratch.calls)
+    monkeypatch.setattr(
+        rl, "wait_for_scan",
+        lambda client, section, what, expect_items=True, bar=None, poll_seconds=30, count_analyzed=None, quiet_poll_seconds=30, analysis_in_note=False: seen.append((what, analysis_in_note)),
+    )
+    original = rl.plan_scan_units
+    monkeypatch.setattr(rl, "plan_scan_units", lambda target, max_tracks=0: original(target, 2))
+    context = make_context(tmp_path)
+    context.scratch, context.client = scratch, scratch.client
+    target = target_of_paths(["A/x/1", "A/x/2", "A/y/1", "A/y/2", "A/direct"])
+    rl.scan_library(context, target, [LOSSLESS_FOLDER])
+    assert [(what.endswith(")"), in_note) for what, in_note in seen] == [(True, True)] * 3 + [(False, False)]
+
+
+def test_a_wait_without_the_analysis_keeps_the_total_and_the_text_of_the_bar_while_the_count_grows(ticker, monkeypatch):
+    bar = AnalysisBar(1000)
+    bar.desc = "Step 12 of 40  Scanning the lossless library "
+    client = SimpleNamespace(section_is_refreshing=scripted([True] * 4 + [False] * 3), scan_section=pytest.fail)
+    monkeypatch.setattr(rl, "read_counts", scripted([(1, 1, 60), (1, 1, 100), (1, 1, 100), (1, 1, 150), (1, 1, 150), (1, 1, 150), (1, 1, 150)]))
+    rl.wait_for_scan(client, 10, "test", bar=bar, poll_seconds=30)
+    assert "reset" not in bar.seen
+    assert bar.total == 1000 and "Scanning the lossless library" in bar.desc
+    assert bar.seen[:4] == [60, 100, 100, 150]
+
+
+def test_a_wait_with_the_analysis_in_a_note_keeps_the_total_and_the_text_of_the_bar_and_logs_the_analysis(ticker, monkeypatch, caplog):
+    bar = AnalysisBar(1000)
+    bar.desc = "Step 12 of 40  Scanning the lossless library "
+    bar.notes = []
+    bar.set_postfix_str = lambda text, refresh=True: bar.notes.append(text)
+    client = SimpleNamespace(section_is_refreshing=scripted([True] * 5 + [False] * 3), scan_section=pytest.fail)
+    monkeypatch.setattr(rl, "read_counts", scripted([(1, 1, 60), (1, 1, 100), (1, 1, 100), (1, 1, 100), (1, 1, 100), (1, 1, 100), (1, 1, 100), (1, 1, 100)]))
+    with caplog.at_level("INFO"):
+        rl.wait_for_scan(client, 10, "test", bar=bar, poll_seconds=30, count_analyzed=scripted([0, 40, 100]), analysis_in_note=True)
+    assert "reset" not in bar.seen
+    assert bar.total == 1000 and "Scanning the lossless library" in bar.desc
+    assert "analyzing 40 of 100" in bar.notes and bar.notes[-1] == ""
+    assert any("analyzing; 40 of 100 tracks (40%)" in record.getMessage() for record in caplog.records)

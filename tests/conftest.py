@@ -331,6 +331,7 @@ class FakeDocker:
         self.preferences = database_dir.parent.parent / scratch_server.PREFERENCES_FILE
         self.leave_wal_after_stop = False
         self.running = True
+        self.starts = 0
 
     def __call__(self, arguments: list[str]) -> str:
         self.commands.append(list(arguments))
@@ -341,7 +342,11 @@ class FakeDocker:
             return self.preferences.read_text() if self.preferences.exists() else ""
         if arguments[0] == "exec":
             return ""
+        if arguments[0] == "inspect":
+            # The start time of the container; it changes at every start.
+            return f"2026-12-17T10:00:0{self.starts}Z\n"
         if arguments[0] == "start":
+            self.starts += 1
             self.running = True
         if arguments[0] == "stop":
             self.running = False

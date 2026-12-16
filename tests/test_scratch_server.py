@@ -8,13 +8,17 @@
 ################################################################################
 
 import subprocess
+import time
 
 import pytest
 
 import scratch_server
 from plex_api import PlexServerError
+from plex_tagger_helper import start_steps, steps_shown
 from scratch_server import (
     EMPTY_FOLDER,
+    INTEGRITY_CHECK_ARGUMENTS,
+    LIBRARY_DATABASE_IN_CONTAINER,
     PREFERENCES_IN_CONTAINER,
     ScratchServer,
     parse_server_settings,
@@ -111,6 +115,12 @@ def test_the_server_keeps_the_token_for_the_log_filter(server_folder, fake_serve
     ["exec", "plex-test", "cat", "/etc/passwd"],
     ["exec", "production", "cat", PREFERENCES_IN_CONTAINER],
     ["exec", "plex-test"],
+    ["exec", "plex-test", "/usr/lib/plexmediaserver/Plex SQLite", "/config/x.db", "DROP TABLE metadata_items;"],
+    ["exec", "plex-test", "/usr/lib/plexmediaserver/Plex SQLite", LIBRARY_DATABASE_IN_CONTAINER, "PRAGMA integrity_check(30);"],
+    ["exec", "production"] + INTEGRITY_CHECK_ARGUMENTS,
+    ["inspect", "plex-test"],
+    ["inspect", "--format", "{{.Config.Env}}", "plex-test"],
+    ["inspect", "--format", "{{.State.StartedAt}}", "production"],
     [],
 ])
 @pytest.mark.parametrize("test_host", ["", NAS_ADDRESS])
@@ -133,6 +143,8 @@ ALLOWED_DOCKER_COMMANDS = [
     ["context", "inspect", "synology", "--format", "{{.Endpoints.docker.Host}}"],
     ["exec", "plex-test", "cat", PREFERENCES_IN_CONTAINER],
     ["exec", "plex-test", "mkdir", "-p", EMPTY_FOLDER],
+    ["inspect", "--format", "{{.State.StartedAt}}", "plex-test"],
+    ["exec", "plex-test"] + INTEGRITY_CHECK_ARGUMENTS,
 ]
 
 
@@ -246,6 +258,36 @@ def test_a_wal_file_that_stays_after_the_stop_fails_the_run(server_folder, fake_
     assert clock.now >= 120
 
 
+def test_the_error_of_a_stop_with_a_wal_file_names_the_file(server_folder, fake_server):
+    server, _, _ = make_server(server_folder, fake_server, leave_wal_after_stop=True)
+    with pytest.raises(PlexServerError, match="com.plexapp.plugins.library.db-wal"):
+        server.stop()
+
+
+def test_a_stop_that_does_not_need_a_clean_folder_returns_with_a_warning_and_does_not_wait(
+    server_folder, fake_server, caplog
+):
+    server, docker, clock = make_server(server_folder, fake_server, leave_wal_after_stop=True)
+    server.stop(require_clean=False)
+    assert docker.commands == [["stop", "-t", "60", "plex-test"]]
+    assert clock.now == 0
+    assert "com.plexapp.plugins.library.db-wal" in caplog.text
+    assert "removes them when it loads the databases" in caplog.text
+
+
+def test_a_stop_that_does_not_need_a_clean_folder_says_nothing_when_the_folder_is_clean(server_folder, fake_server, caplog):
+    server, _, _ = make_server(server_folder, fake_server)
+    server.stop(require_clean=False)
+    assert "not complete" not in caplog.text
+
+
+def test_the_leftover_names_do_not_include_the_database_files_or_the_folders_of_synology(server_folder, fake_server):
+    (server_folder.database_dir / "@eaDir").mkdir()
+    (server_folder.database_dir / "com.plexapp.plugins.library.db-shm").write_bytes(b"x")
+    server, _, _ = make_server(server_folder, fake_server)
+    assert server.leftover_names() == ["com.plexapp.plugins.library.db-shm"]
+
+
 def test_a_folder_that_synology_makes_does_not_fail_the_stop(server_folder, fake_server):
     (server_folder.database_dir / "@eaDir").mkdir()
     server, docker, _ = make_server(server_folder, fake_server)
@@ -334,6 +376,39 @@ def test_start_waits_through_503_answers_and_builds_the_client(server_folder):
         # Three 503 answers, one good answer, and the identity check.
         assert [path for _, path, _ in stub.requests].count("/identity") == 5
         assert all("X-Plex-Token" not in headers for _, _, headers in stub.requests)
+    finally:
+        stub.stop()
+
+
+def test_the_client_has_no_database_file_outside_the_container_on_the_nas(server_folder):
+    stub = FakePlexServer()
+    try:
+        server, _, _ = make_server(server_folder, stub)
+        server.start_and_wait()
+        assert server.client.database_file is None
+    finally:
+        stub.stop()
+
+
+def test_the_client_reads_the_counts_from_the_database_file_in_the_container_on_the_nas(server_folder, monkeypatch):
+    monkeypatch.setenv("PLEX_TEST_HOST", NAS_ADDRESS)
+    stub = FakePlexServer()
+    try:
+        server, _, _ = make_server(server_folder, stub)
+        # The test host of the NAS is not reachable from a test, so the stub is reached at the local address.
+        monkeypatch.setattr(server, "find_address", lambda: f"http://127.0.0.1:{stub.port}")
+        server.start_and_wait()
+        assert server.client.database_file == server_folder.database_dir / DATABASE_NAMES[0]
+    finally:
+        stub.stop()
+
+
+def test_the_client_of_the_server_reads_the_errors_of_sqlite_from_the_log_of_the_server(server_folder):
+    stub = FakePlexServer()
+    try:
+        server, _, _ = make_server(server_folder, stub)
+        server.start_and_wait()
+        assert server.client.error_reader == server.sqlite_error_lines
     finally:
         stub.stop()
 
@@ -529,3 +604,188 @@ def test_load_can_replace_one_database_and_leaves_the_other(server_folder, fake_
     server.load_databases({"library": new})
     assert (server_folder.database_dir / "com.plexapp.plugins.library.db").read_bytes() == new.read_bytes()
     assert blobs.read_bytes() == before
+
+
+################################################################################
+### The count of the items that Plex marks as deleted
+################################################################################
+
+MARK = "DEBUG - [Req#6f] Soft-deleting media item {}.\n"
+OTHER = "DEBUG - Request: GET /identity\n"
+
+
+def write_log(path, numbers, other=1):
+    path.write_text("".join(OTHER * other + "".join(MARK.format(n) for n in numbers)), encoding="utf-8")
+
+
+def append_log(path, numbers):
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write("".join(MARK.format(n) for n in numbers))
+
+
+def test_the_counter_counts_only_the_lines_written_after_it_was_made(tmp_path):
+    log = tmp_path / "Plex Media Server.log"
+    write_log(log, range(5))
+    counter = scratch_server.SoftDeleteCounter(tmp_path)
+    assert counter.update() == 0
+    append_log(log, range(5, 12))
+    assert counter.update() == 7
+    assert counter.update() == 7
+
+
+def test_the_counter_does_not_count_a_line_that_is_not_complete_yet(tmp_path):
+    log = tmp_path / "Plex Media Server.log"
+    write_log(log, [])
+    counter = scratch_server.SoftDeleteCounter(tmp_path)
+    with open(log, "a", encoding="utf-8") as handle:
+        handle.write(MARK.format(1) + "DEBUG - [Req#6f] Soft-deleting me")
+    assert counter.update() == 1
+    with open(log, "a", encoding="utf-8") as handle:
+        handle.write("dia item 2.\n")
+    assert counter.update() == 2
+
+
+def test_the_counter_follows_the_log_through_one_rotation(tmp_path):
+    log = tmp_path / "Plex Media Server.log"
+    write_log(log, [])
+    counter = scratch_server.SoftDeleteCounter(tmp_path)
+    append_log(log, range(10))
+    assert counter.update() == 10
+    append_log(log, range(10, 15))
+    log.rename(tmp_path / "Plex Media Server.1.log")
+    write_log(log, range(15, 18))
+    assert counter.update() == 18
+    assert counter.update() == 18
+
+
+def test_the_counter_follows_the_log_through_two_rotations_between_two_reads(tmp_path):
+    log = tmp_path / "Plex Media Server.log"
+    write_log(log, [])
+    counter = scratch_server.SoftDeleteCounter(tmp_path)
+    append_log(log, range(4))
+    log.rename(tmp_path / "Plex Media Server.2.log")
+    write_log(tmp_path / "Plex Media Server.1.log", range(4, 9))
+    write_log(log, range(9, 11))
+    assert counter.update() == 11
+
+
+def test_the_counter_follows_a_log_that_is_copied_and_emptied(tmp_path):
+    log = tmp_path / "Plex Media Server.log"
+    write_log(log, [])
+    counter = scratch_server.SoftDeleteCounter(tmp_path)
+    append_log(log, range(6))
+    assert counter.update() == 6
+    append_log(log, range(6, 9))
+    (tmp_path / "Plex Media Server.1.log").write_bytes(log.read_bytes())
+    log.write_text(OTHER, encoding="utf-8")
+    append_log(log, range(9, 10))
+    assert counter.update() == 10
+
+
+def test_the_counter_needs_the_log(tmp_path):
+    with pytest.raises(OSError):
+        scratch_server.SoftDeleteCounter(tmp_path)
+
+
+def test_the_counter_keeps_the_same_file_when_the_share_gives_a_new_inode_number_at_each_call(tmp_path, monkeypatch):
+    log = tmp_path / "Plex Media Server.log"
+    write_log(log, [])
+    counter = scratch_server.SoftDeleteCounter(tmp_path)
+    append_log(log, range(5))
+    numbers = iter(range(10 ** 6))
+    monkeypatch.setattr(scratch_server.SoftDeleteCounter, "stat_of", staticmethod(lambda path: (1, next(numbers))))
+    assert counter.update() == 5
+    append_log(log, range(5, 8))
+    assert counter.update() == 8
+
+
+def test_the_watch_reads_the_log_in_a_thread_until_the_block_ends(tmp_path):
+    log = tmp_path / "Plex Media Server.log"
+    write_log(log, [])
+    counter = scratch_server.SoftDeleteCounter(tmp_path)
+    with counter.watch(seconds=0.02):
+        append_log(log, range(3))
+        deadline = time.time() + 5
+        while counter.total < 3 and time.time() < deadline:
+            time.sleep(0.02)
+    assert counter.total == 3
+
+
+################################################################################
+### Restart and start time (the scan step restarts the server between rounds)
+################################################################################
+
+def test_the_start_time_is_read_from_docker_and_changes_at_each_start(server_folder, fake_server):
+    server, docker, _ = make_server(server_folder, fake_server)
+    first = server.started_at()
+    server.start_container()
+    assert server.started_at() != first
+    assert docker.commands[0] == ["inspect", "--format", "{{.State.StartedAt}}", "plex-test"]
+
+
+def test_a_restart_stops_waits_for_a_clean_folder_starts_and_replaces_the_client_with_no_numbered_step(server_folder, fake_server):
+    server, docker, _ = make_server(server_folder, fake_server)
+    server.start_container()
+    old_client = server.client
+    docker.commands.clear()
+    start_steps(5)
+    server.restart()
+    assert docker.verbs() == ["stop", "start", "context", "port", "exec"]
+    assert server.client is not None and server.client is not old_client
+    assert steps_shown() == 0
+
+
+def test_a_restart_fails_when_a_wal_file_stays_after_the_stop(server_folder, fake_server):
+    server, docker, _ = make_server(server_folder, fake_server, leave_wal_after_stop=True)
+    with pytest.raises(PlexServerError, match="clean stop"):
+        server.restart()
+
+
+################################################################################
+### The check of the library database, and the errors of SQLite in the log
+################################################################################
+
+def test_the_check_of_the_library_database_reads_only_and_gives_the_faults(server_folder, fake_server):
+    server, _, _ = make_server(server_folder, fake_server)
+    calls = []
+
+    def runner(arguments):
+        calls.append(arguments)
+        return "row 1452480 missing from index index_metadata_items_on_title_sort\n\nwrong # of entries in index index_x\n"
+
+    server.run_docker = runner
+    assert server.check_library_database() == [
+        "row 1452480 missing from index index_metadata_items_on_title_sort", "wrong # of entries in index index_x",
+    ]
+    assert calls == [["exec", "plex-test"] + INTEGRITY_CHECK_ARGUMENTS]
+    assert INTEGRITY_CHECK_ARGUMENTS[1] == "-readonly"
+
+
+def test_the_check_of_the_library_database_gets_a_long_time_to_run(monkeypatch):
+    seen = {}
+
+    def fake_run(command, **kwargs):
+        seen["timeout"] = kwargs["timeout"]
+        return subprocess.CompletedProcess(command, 0, stdout="ok\n", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    run_docker(["exec", "plex-test"] + INTEGRITY_CHECK_ARGUMENTS)
+    assert seen["timeout"] == scratch_server.INTEGRITY_SECONDS
+
+
+def test_the_errors_of_sqlite_are_read_from_the_log_of_the_server(server_folder, fake_server):
+    server, _, _ = make_server(server_folder, fake_server)
+    server.log_dir.mkdir(parents=True, exist_ok=True)
+    lines = [f"Dec 20, 2026 15:09:{i:02d}.000 [1] ERROR - [Req#1] SQLITE3:0x208, 779, index corruption at line {i}" for i in range(10)]
+    (server.log_dir / "Plex Media Server.log").write_text("DEBUG - fine\n" + "\n".join(lines) + "\nDEBUG - fine\n")
+    found = server.sqlite_error_lines()
+    assert len(found) == scratch_server.SQLITE_ERROR_LINES
+    assert found[-1].endswith("index corruption at line 9")
+
+
+def test_a_log_without_an_error_of_sqlite_gives_no_lines_and_a_missing_log_is_no_error(server_folder, fake_server):
+    server, _, _ = make_server(server_folder, fake_server)
+    server.log_dir.mkdir(parents=True, exist_ok=True)
+    assert server.sqlite_error_lines() == []
+    (server.log_dir / "Plex Media Server.log").write_text("DEBUG - fine\n")
+    assert server.sqlite_error_lines() == []

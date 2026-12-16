@@ -56,10 +56,11 @@ def make_plex_database(path: Path, artists, albums, tracks, taggings=()) -> Path
     statements = [
         'CREATE TABLE metadata_items (id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, library_section_id integer, '
         'parent_id integer, metadata_type integer, guid varchar(255), title varchar(255), title_sort varchar(255), '
-        'hash varchar(255), "index" integer, absolute_index integer, summary text)',
+        'hash varchar(255), "index" integer, absolute_index integer, summary text, deleted_at integer)',
         "CREATE INDEX index_title_sort_icu ON metadata_items (title_sort COLLATE icu_root)",
         "CREATE TABLE media_items (id INTEGER PRIMARY KEY, metadata_item_id integer)",
-        "CREATE TABLE media_parts (id INTEGER PRIMARY KEY, media_item_id integer, file varchar(255))",
+        "CREATE TABLE media_parts (id INTEGER PRIMARY KEY, media_item_id integer, file varchar(255), deleted_at integer)",
+        "CREATE TABLE library_sections (id INTEGER PRIMARY KEY, language varchar(255))",
         'CREATE TABLE tags (id INTEGER PRIMARY KEY, tag varchar(255), tag_type integer)',
         'CREATE TABLE taggings (id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, metadata_item_id integer, '
         'tag_id integer, "index" integer, text varchar(255), time_offset integer, end_time_offset integer, '
@@ -67,6 +68,8 @@ def make_plex_database(path: Path, artists, albums, tracks, taggings=()) -> Path
         "CREATE TABLE fts_titles (docid INTEGER, title TEXT)",
         "INSERT INTO tags VALUES (1, 'Rock', 1), (2, 'Blues', 1)",
     ]
+    for section in sorted({row[1] for row in [*artists, *albums, *tracks]}):
+        statements.append(f"INSERT INTO library_sections VALUES ({section}, 'xn')")
     for artist_id, section, title in artists:
         statements.append(
             f"INSERT INTO metadata_items (id, library_section_id, metadata_type, guid, title, title_sort) VALUES "
@@ -85,7 +88,7 @@ def make_plex_database(path: Path, artists, albums, tracks, taggings=()) -> Path
             f"VALUES ({track_id}, {section}, {album_id}, {TRACK}, '{guid}', 't{track_id}', 't{track_id}', {number})"
         )
         statements.append(f"INSERT INTO media_items VALUES ({track_id}, {track_id})")
-        statements.append(f"INSERT INTO media_parts VALUES ({track_id}, {track_id}, '{LIBRARY}{file}')")
+        statements.append(f"INSERT INTO media_parts (id, media_item_id, file) VALUES ({track_id}, {track_id}, '{LIBRARY}{file}')")
     for item_id, tag_id in taggings:
         statements.append(f"INSERT INTO taggings (metadata_item_id, tag_id, \"index\") VALUES ({item_id}, {tag_id}, 0)")
     statements.extend(TRIGGERS)
@@ -298,7 +301,7 @@ def test_a_guid_that_already_exists_rolls_everything_back(tmp_path):
     connection.commit()
     connection.close()
     before = read(path, "SELECT id, parent_id, guid FROM metadata_items ORDER BY id")
-    with pytest.raises(ValueError, match="already the guid of row 25"):
+    with pytest.raises(ValueError, match="held by more than one track"):
         run_separation(path)
     assert read(path, "SELECT id, parent_id, guid FROM metadata_items ORDER BY id") == before
 
@@ -458,7 +461,7 @@ def delete_databases(tmp_path) -> tuple[Path, Path]:
         # row without an item. Queue 5 holds no item.
         "INSERT INTO play_queue_items (play_queue_id, metadata_item_id) VALUES (1, 20), (1, 40), (2, 21), (3, 999), (4, 40), (4, NULL)",
         "INSERT INTO media_items VALUES (500, 999)",
-        "INSERT INTO media_parts VALUES (500, 500, 'x'), (501, 777, 'y')",
+        "INSERT INTO media_parts (id, media_item_id, file) VALUES (500, 500, 'x'), (501, 777, 'y')",
         "INSERT INTO media_streams VALUES (600, 20, 20), (601, 500, 500), (602, 20, 777), (603, 40, 40)",
     ]
     for statement in statements:
@@ -640,3 +643,146 @@ def test_the_leftover_check_passes_after_the_step_and_names_what_is_left(tmp_pat
     run_delete(library)
     plex_sql.edit_blobs(blobs, library)
     assert plex_sql.check_no_leftovers(library, blobs, MUSIC) == []
+
+################################################################################
+### Duplicate guids at the end of a separation (and not during it)
+################################################################################
+
+def test_a_guid_that_clashes_only_until_the_other_track_moves_is_accepted(tmp_path):
+    # Row 10 holds folders A (2 tracks) and B (3). Row 11 holds A (2 tracks) and C (1). Track 20 goes to row 11 and
+    # gets the guid of track 25 (11/-1/1), which leaves row 11 in the next move.
+    path = make_plex_database(
+        tmp_path / "library.db", [(1, 10, "Band")], [(10, 10, 1, "Hits"), (11, 10, 1, "Hits")],
+        [
+            (20, 10, 10, f"{A}/01 - a.flac", -1, 1), (21, 10, 10, f"{A}/02 - b.flac", -1, 2),
+            (22, 10, 10, f"{B}/01 - a.flac", -1, 1), (23, 10, 10, f"{B}/02 - b.flac", -1, 2),
+            (24, 10, 10, f"{B}/03 - c.flac", -1, 3),
+            (25, 10, 11, f"{C}/01 - a.flac", -1, 1),
+            (26, 10, 11, f"{A}/03 - c.flac", -1, 3), (27, 10, 11, f"{A}/04 - d.flac", -1, 4),
+        ],
+    )
+    separations = run_separation(path)
+    assert len(separations) == 2
+    guids = [row[0] for row in read(path, "SELECT guid FROM metadata_items WHERE metadata_type = 10")]
+    assert len(guids) == len(set(guids)) == 8
+
+
+def test_the_check_names_the_duplicate_guids_and_their_tracks(tmp_path):
+    path = mixed_database(tmp_path)
+    connection = plex_sql.open_writable_database(path)
+    connection.execute("UPDATE metadata_items SET guid = (SELECT guid FROM metadata_items WHERE id = 21) WHERE id = 20")
+    with pytest.raises(ValueError, match=r"tracks 20,21|tracks 21,20"):
+        plex_sql.check_unique_track_guids(connection, [10])
+    connection.close()
+
+################################################################################
+### Placeholder guids
+################################################################################
+
+def make_placeholders(path, *rows):
+    """Give the rows the guid local://<id>."""
+    connection = connect(path)
+    for row_id in rows:
+        connection.execute("UPDATE metadata_items SET guid = ? WHERE id = ?", (f"local://{row_id}", row_id))
+    connection.commit()
+    connection.close()
+
+
+def test_a_placeholder_gets_the_final_guid_of_its_kind(tmp_path):
+    path = make_plex_database(
+        tmp_path / "library.db", [(1, 10, "Band")], [(10, 10, 1, "Hits")],
+        [(20, 10, 10, f"{A}/01 - a.flac", 2, 5), (21, 10, 10, f"{A}/02 - b.flac", -1, 6)],
+    )
+    connection = connect(path)
+    connection.execute("UPDATE metadata_items SET absolute_index = NULL WHERE id = 21")
+    connection.execute("UPDATE metadata_items SET absolute_index = 2 WHERE id = 20")
+    connection.commit()
+    connection.close()
+    make_placeholders(path, 1, 10, 20, 21)
+    connection = plex_sql.open_writable_database(path)
+    assert plex_sql.count_placeholder_guids(connection, [10]) == 4
+    assert plex_sql.repair_placeholder_guids(connection, [10]) == 4
+    assert plex_sql.count_placeholder_guids(connection, [10]) == 0
+    connection.close()
+    guids = dict(read(path, "SELECT id, guid FROM metadata_items"))
+    assert guids[1] == "com.plexapp.agents.none://1?lang=xn"
+    assert guids[10] == "com.plexapp.agents.none://10?lang=xn"
+    assert guids[20] == "com.plexapp.agents.none://10/2/5?lang=xn"
+    assert guids[21] == "com.plexapp.agents.none://10/-1/6?lang=xn"
+
+
+def test_the_language_of_the_section_is_used_and_a_second_repair_changes_nothing(tmp_path):
+    path = make_plex_database(
+        tmp_path / "library.db", [(1, 10, "Band")], [(10, 10, 1, "Hits")],
+        [(20, 10, 10, f"{A}/01 - a.flac", -1, 1), (21, 10, 10, f"{A}/02 - b.flac", -1, 2)],
+    )
+    connection = connect(path)
+    connection.execute("UPDATE library_sections SET language = 'en-US' WHERE id = 10")
+    connection.commit()
+    connection.close()
+    make_placeholders(path, 20)
+    connection = plex_sql.open_writable_database(path)
+    assert plex_sql.repair_placeholder_guids(connection, [10]) == 1
+    before = connection.execute("SELECT id, guid FROM metadata_items ORDER BY id").fetchall()
+    assert plex_sql.repair_placeholder_guids(connection, [10]) == 0
+    assert connection.execute("SELECT id, guid FROM metadata_items ORDER BY id").fetchall() == before
+    connection.close()
+    assert read(path, "SELECT guid FROM metadata_items WHERE id = 20") == [("com.plexapp.agents.none://10/-1/1?lang=en-US",)]
+
+
+def test_a_placeholder_track_without_a_track_number_stops_the_repair_and_changes_nothing(tmp_path):
+    path = mixed_database(tmp_path)
+    make_placeholders(path, 20, 21)
+    connection = connect(path)
+    connection.execute('UPDATE metadata_items SET "index" = NULL WHERE id = 21')
+    connection.commit()
+    connection.close()
+    before = read(path, "SELECT id, guid FROM metadata_items ORDER BY id")
+    connection = plex_sql.open_writable_database(path)
+    with pytest.raises(ValueError, match="Track 21 has a placeholder guid and no track number"):
+        plex_sql.repair_placeholder_guids(connection, [10])
+    connection.close()
+    assert read(path, "SELECT id, guid FROM metadata_items ORDER BY id") == before
+
+
+def test_a_repair_that_would_make_two_guids_the_same_is_rolled_back(tmp_path):
+    path = mixed_database(tmp_path)
+    # Track 20 and track 25 (row 11) are not in one album, but give track 21 the number of track 20 in row 10.
+    connection = connect(path)
+    connection.execute('UPDATE metadata_items SET "index" = 1 WHERE id = 21')
+    connection.commit()
+    connection.close()
+    make_placeholders(path, 21)
+    before = read(path, "SELECT id, guid FROM metadata_items ORDER BY id")
+    connection = plex_sql.open_writable_database(path)
+    with pytest.raises(ValueError, match="held by more than one track"):
+        plex_sql.repair_placeholder_guids(connection, [10])
+    connection.close()
+    assert read(path, "SELECT id, guid FROM metadata_items ORDER BY id") == before
+
+
+def test_only_the_named_sections_are_repaired(tmp_path):
+    path = make_plex_database(
+        tmp_path / "library.db", [(1, 10, "Band"), (2, 20, "Other")], [(10, 10, 1, "Hits"), (11, 20, 2, "Hits")],
+        [(20, 10, 10, f"{A}/01 - a.flac", -1, 1), (21, 20, 11, f"{A}/01 - a.flac", -1, 1)],
+    )
+    make_placeholders(path, 20, 21)
+    connection = plex_sql.open_writable_database(path)
+    assert plex_sql.repair_placeholder_guids(connection, [10]) == 1
+    connection.close()
+    assert read(path, "SELECT guid FROM metadata_items WHERE id = 21") == [("local://21",)]
+
+################################################################################
+### The paths of the tracks that a stopped server holds
+################################################################################
+
+def test_the_paths_of_the_tracks_are_read_below_the_library_folder_and_deleted_rows_are_left_out(tmp_path):
+    path = mixed_database(tmp_path)
+    connection = connect(path)
+    connection.execute("UPDATE media_parts SET deleted_at = 1 WHERE id = 20")
+    connection.execute("UPDATE metadata_items SET deleted_at = 1 WHERE id = 21")
+    connection.execute("UPDATE media_parts SET file = '/elsewhere/x.flac' WHERE id = 22")
+    connection.commit()
+    connection.close()
+    paths = plex_sql.read_track_paths(path, 10, "lossless")
+    assert paths == {f"{A}/03 - c.flac", f"{B}/02 - b.flac", f"{B}/03 - c.flac"}

@@ -21,9 +21,11 @@
 ################################################################################
 
 # Standard library imports
+import contextlib
 import logging
 import os
 import subprocess
+import threading
 import time
 import xml.etree.ElementTree as ElementTree
 from dataclasses import dataclass, field
@@ -33,7 +35,7 @@ from urllib.parse import urlparse
 
 # Local imports
 from plex_api import PlexClient, PlexServerError, add_token_filter
-from plex_tagger_helper import DATABASE_FILES, check_database, copy_and_check, copy_file, step_bar
+from plex_tagger_helper import DATABASE_FILES, check_database, copy_and_check, copy_file, show_notice, step_bar
 
 ################################################################################
 ### Constants
@@ -49,6 +51,7 @@ DEFAULT_TEST_SERVER_DIR = Path("/Volumes/docker/plex-test")
 DOCKER_CONTEXT = "synology"
 TEST_HOST_VARIABLE = "PLEX_TEST_HOST"
 CONTAINER_NAME = "plex-test"
+START_TIME_FORMAT = "{{.State.StartedAt}}"
 CONTAINER_PORT = "32400/tcp"
 STOP_TIMEOUT_SECONDS = 60
 PRODUCTION_PORT = 32400
@@ -59,6 +62,17 @@ PRODUCTION_PORT = 32400
 # created again.
 PREFERENCES_IN_CONTAINER = "/config/Library/Application Support/Plex Media Server/Preferences.xml"
 EMPTY_FOLDER = "/tmp/emptyloc"
+# The check of the library database with the SQLite of Plex (it has the collations and the tokenizers of Plex, so
+# it finds an index that Plex rejects and a standard SQLite does not). It reads only, and it names the index and the
+# row of each fault. The server must be running, because the command runs inside the container.
+PLEX_SQLITE = "/usr/lib/plexmediaserver/Plex SQLite"
+LIBRARY_DATABASE_IN_CONTAINER = "/config/Library/Application Support/Plex Media Server/Plug-in Support/Databases/com.plexapp.plugins.library.db"
+INTEGRITY_ROWS = 30
+INTEGRITY_SECONDS = 7200
+# The text that Plex writes to its log for an error of SQLite (for example "SQLITE3:0x208, 779, index corruption").
+SQLITE_ERROR_TEXT = b"SQLITE3:"
+SQLITE_ERROR_LINES = 6
+INTEGRITY_CHECK_ARGUMENTS = [PLEX_SQLITE, "-readonly", LIBRARY_DATABASE_IN_CONTAINER, f"PRAGMA integrity_check({INTEGRITY_ROWS});"]
 
 # The longest time that one Docker command may take, by command.
 DOCKER_COMMAND_SECONDS = {"stop": 180, "start": 120}
@@ -79,6 +93,13 @@ SIDE_FILE_SUFFIXES = ("-wal", "-shm")
 SERVER_FOLDER = Path("config") / "Library" / "Application Support" / "Plex Media Server"
 PREFERENCES_FILE = "Preferences.xml"
 DATABASE_FOLDER = Path("Plug-in Support") / "Databases"
+LOG_FOLDER = "Logs"
+SERVER_LOG = "Plex Media Server.log"
+# Plex writes this text once for each media item that a call marks as deleted (tested, docs/plex-access.md, section 3, item 10).
+SOFT_DELETE_TEXT = b"Soft-deleting media item"
+ROTATED_LOGS = 5
+# The seconds between two reads of the log while the counter watches it. Plex fills the log in about a minute and keeps five rotated files, so the reads must be much shorter than that, whatever --poll-seconds is.
+WATCH_SECONDS = 15
 
 logger = logging.getLogger(__name__)
 
@@ -101,8 +122,8 @@ def run_docker(arguments: list[str]) -> str:
     The command starts with "docker --context synology". When the environment variable
     PLEX_TEST_HOST is set (in the container on the NAS), it starts with "docker" and has no
     context. It is refused unless it is "stop", "start", or "port" for the container plex-test,
-    "exec" for that container with "cat" of its Preferences.xml or "mkdir -p" of the empty
-    folder, or "context inspect" (which reads the address of the NAS).
+    "inspect" of the start time of that container, "exec" for that container with "cat" of its Preferences.xml, "mkdir -p" of the empty
+    folder, or the read-only integrity check of its library database with Plex SQLite, or "context inspect" (which reads the address of the NAS).
 
     Args:
         arguments: The arguments after "docker --context synology" (or after "docker")
@@ -116,15 +137,18 @@ def run_docker(arguments: list[str]) -> str:
     allowed = (
         (arguments[:1] in (["stop"], ["start"], ["port"]) and CONTAINER_NAME in arguments)
         or arguments[:2] == ["context", "inspect"]
+        or arguments == ["inspect", "--format", START_TIME_FORMAT, CONTAINER_NAME]
         or (
             arguments[:2] == ["exec", CONTAINER_NAME]
-            and arguments[2:] in (["cat", PREFERENCES_IN_CONTAINER], ["mkdir", "-p", EMPTY_FOLDER])
+            and arguments[2:] in (
+                ["cat", PREFERENCES_IN_CONTAINER], ["mkdir", "-p", EMPTY_FOLDER], INTEGRITY_CHECK_ARGUMENTS
+            )
         )
     )
     if not allowed:
         raise PlexServerError(f"Refused a Docker command that is not allowed: {' '.join(arguments)}")
     command = ["docker"] + arguments if get_test_host() else ["docker", "--context", DOCKER_CONTEXT] + arguments
-    seconds = DOCKER_COMMAND_SECONDS.get(arguments[0], DOCKER_DEFAULT_SECONDS)
+    seconds = INTEGRITY_SECONDS if arguments[2:] == INTEGRITY_CHECK_ARGUMENTS else DOCKER_COMMAND_SECONDS.get(arguments[0], DOCKER_DEFAULT_SECONDS)
     logger.info(f"Running: {' '.join(command)}")
     try:
         completed = subprocess.run(command, capture_output=True, text=True, timeout=seconds, check=False)
@@ -199,6 +223,121 @@ def read_server_settings(preferences_file: Path) -> ServerSettings:
 ### The test server
 ################################################################################
 
+class SoftDeleteCounter:
+    """Count the media items that Plex marks as deleted, from the log of the test server.
+
+    While the call that sets an empty folder runs, the counts of the API do not change, but the log has one line
+    "Soft-deleting media item" for each item. The counter starts at the end of the log, so it counts only the lines
+    that are written after it was made. Plex renames the log when it reaches 10 MB (about once a minute during the
+    soft delete) and keeps five older files, so the counter follows the file that it was reading. A rotated file
+    that Plex has already removed is lost, and the count is then a little low.
+    """
+
+    def __init__(self, log_dir: Path) -> None:
+        """
+        Args:
+            log_dir: The Logs folder of the test server
+
+        Raises:
+            OSError: If the log is not there
+        """
+        self.log_dir = log_dir
+        self.total = 0
+        self.lock = threading.Lock()
+        self.identity, self.position = self.stat_of(self.log_path(0)), self.log_path(0).stat().st_size
+
+    def log_path(self, number: int) -> Path:
+        """The current log (0) or the rotated file with the number 1 to ROTATED_LOGS."""
+        return self.log_dir / (SERVER_LOG if number == 0 else SERVER_LOG.replace(".log", f".{number}.log"))
+
+    @staticmethod
+    def stat_of(path: Path) -> tuple[int, int]:
+        """The identity of a file: its device and its inode, which stay the same when Plex renames it."""
+        status = path.stat()
+        return status.st_dev, status.st_ino
+
+    def read_from(self, path: Path, position: int) -> tuple[int, int]:
+        """Count the lines in a file from a position, up to its last complete line.
+
+        Returns:
+            The number of lines and the position after the last complete line
+        """
+        with open(path, "rb") as handle:
+            handle.seek(position)
+            data = handle.read()
+        end = data.rfind(b"\n") + 1
+        return data[:end].count(SOFT_DELETE_TEXT), position + end
+
+    def update(self) -> int:
+        """Read the new lines of the log.
+
+        Returns:
+            The number of items that were marked since the counter was made
+
+        Raises:
+            OSError: If the log cannot be read
+        """
+        with self.lock:
+            return self.read_new()
+
+    @contextlib.contextmanager
+    def watch(self, seconds: float = WATCH_SECONDS):
+        """Read the log every few seconds in a thread, so that no rotated file is lost between two polls of the run.
+
+        Inside the block, update() gives the count of the last read. A read that fails is tried again at the next time.
+
+        Args:
+            seconds: The seconds between two reads
+        """
+        stop = threading.Event()
+
+        def loop() -> None:
+            while not stop.wait(seconds):
+                try:
+                    self.update()
+                except OSError as e:
+                    logger.warning(f"The log of the test server cannot be read ({e}); the count of the soft delete waits")
+
+        thread = threading.Thread(target=loop, daemon=True)
+        thread.start()
+        try:
+            yield self
+        finally:
+            stop.set()
+            thread.join()
+
+    def read_new(self) -> int:
+        """Read the new lines of the log (update() calls it with the lock)."""
+        current = self.log_path(0)
+        identity, size = self.stat_of(current), current.stat().st_size
+        if identity == self.identity and size >= self.position:
+            found, self.position = self.read_from(current, self.position)
+            self.total += found
+            return self.total
+        # The log was rotated: finish the old file (now a rotated file), then read every newer rotated file and the new log.
+        old_number = next(
+            (number for number in range(1, ROTATED_LOGS + 1)
+             if self.log_path(number).exists() and self.stat_of(self.log_path(number)) == self.identity),
+            1 if identity == self.identity else None,
+        )
+        if old_number is None and size >= self.position:
+            # No rotated file is the old file, and the log has not shrunk: the identity reads differently on this share
+            # (a network share can give a new inode number at each call), so go on with the same file.
+            found, self.position = self.read_from(current, self.position)
+            self.total += found
+            return self.total
+        if old_number is not None:
+            found, _ = self.read_from(self.log_path(old_number), self.position)
+            self.total += found
+            for number in range(old_number - 1, 0, -1):
+                found, _ = self.read_from(self.log_path(number), 0)
+                self.total += found
+        found, self.position = self.read_from(current, 0)
+        self.total += found
+        self.identity = identity
+        return self.total
+
+
 class ScratchServer:
     """The test server plex-test, controlled through Docker and the mounted share.
 
@@ -242,6 +381,7 @@ class ScratchServer:
 
         server_folder = server_dir / SERVER_FOLDER
         self.database_dir = server_folder / DATABASE_FOLDER
+        self.log_dir = server_folder / LOG_FOLDER
         if not self.database_dir.is_dir():
             raise FileNotFoundError(f"The databases folder of the test server is not found: {self.database_dir}")
         self.settings = read_server_settings(server_folder / PREFERENCES_FILE)
@@ -313,10 +453,19 @@ class ScratchServer:
     ### Stop, load, start
     ############################################################################
 
-    def folder_is_clean(self) -> bool:
-        """Say whether the databases folder holds exactly the two database files.
+    def leftover_names(self) -> list[str]:
+        """List the files in the databases folder that are not one of the two database files.
 
         The folders that Synology makes for its own index (@eaDir, @tmp) are not counted. They are not from Plex.
+
+        Returns:
+            The sorted names, for example the -wal and -shm files that a killed server leaves
+        """
+        names = {path.name for path in self.database_dir.iterdir() if not path.name.startswith(SYNOLOGY_SYSTEM_PREFIX)}
+        return sorted(names - set(DATABASE_FILES.values()))
+
+    def folder_is_clean(self) -> bool:
+        """Say whether the databases folder holds exactly the two database files.
 
         Returns:
             True after a clean stop
@@ -324,21 +473,61 @@ class ScratchServer:
         names = {path.name for path in self.database_dir.iterdir() if not path.name.startswith(SYNOLOGY_SYSTEM_PREFIX)}
         return names == set(DATABASE_FILES.values())
 
-    def stop(self) -> None:
-        """Stop the server cleanly and wait until only the two database files are left.
+    def stop(self, require_clean: bool = True) -> None:
+        """Stop the server and, by default, wait until only the two database files are left.
 
         This is one numbered step. Its bar shows the time used.
 
+        A server that does not end within the stop time of Docker is killed, and a killed server leaves -wal and
+        -shm files that never go away (seen on a library of 224,226 tracks, while a request ran for 20 minutes).
+        Use require_clean=False where the databases of the server are not used afterward: after a failed step, and
+        at the start of a run (load_databases removes the files and replaces both databases).
+
+        Args:
+            require_clean: True to wait for a clean folder and fail when it does not come. False to look once, log
+                a warning that names the leftover files, and go on.
+
         Raises:
-            PlexServerError: If Docker fails, or other files (such as -wal) remain
+            PlexServerError: If Docker fails, or (with require_clean) other files such as -wal remain
         """
         with step_bar("Stopping the test server") as bar:
-            self.run_docker(["stop", "-t", str(STOP_TIMEOUT_SECONDS), CONTAINER_NAME])
-            self.wait_until(
-                self.folder_is_clean, self.settle_seconds,
-                f"a clean stop (only the two database files in {self.database_dir})", progress=bar.update,
-            )
+            if not self.stop_container(require_clean, bar.update):
+                return
         logger.info("The test server is stopped, and its databases are complete")
+
+    def stop_container(self, require_clean: bool, progress: Optional[Callable[[int], None]] = None) -> bool:
+        """Stop the container and check its databases folder (the work of stop, without a numbered step).
+
+        Args:
+            require_clean: See stop
+            progress: A function that is called with 0 at each poll (default: none)
+
+        Returns:
+            True when the folder holds only the two database files. False after a warning (only without require_clean).
+
+        Raises:
+            PlexServerError: If Docker fails, or (with require_clean) other files such as -wal remain
+        """
+        self.run_docker(["stop", "-t", str(STOP_TIMEOUT_SECONDS), CONTAINER_NAME])
+        if require_clean:
+            try:
+                self.wait_until(
+                    self.folder_is_clean, self.settle_seconds,
+                    f"a clean stop (only the two database files in {self.database_dir})", progress=progress,
+                )
+            except PlexServerError as e:
+                leftovers = ", ".join(self.leftover_names()) or "none (a database file is missing)"
+                raise PlexServerError(
+                    f"{e}. These other files are there: {leftovers}. A server that Docker kills leaves -wal and -shm files"
+                ) from None
+        elif not self.folder_is_clean():
+            leftovers = ", ".join(self.leftover_names()) or "none (a database file is missing)"
+            logger.warning(
+                f"The test server is stopped, but its databases are not complete. These other files are in "
+                f"{self.database_dir}: {leftovers}. The next run removes them when it loads the databases"
+            )
+            return False
+        return True
 
     def load_databases(self, sources: dict[str, Path]) -> None:
         """Replace the databases of the stopped server with the working copies.
@@ -385,35 +574,108 @@ class ScratchServer:
             PlexServerError: If the server does not become ready in time, or is another server
         """
         with step_bar("Starting the test server") as bar:
-            # A stopped container publishes no port, so the address is read after the start.
-            # Nothing is sent to the server before the port is checked.
-            self.run_docker(["start", CONTAINER_NAME])
-            url = self.find_address()
-            # The file on the share can show empty bytes after a restart, so read it in the container.
-            settings = parse_server_settings(
-                self.run_docker(["exec", CONTAINER_NAME, "cat", PREFERENCES_IN_CONTAINER]),
-                f"{CONTAINER_NAME}:{PREFERENCES_IN_CONTAINER}",
-            )
-            if settings.token != self.token:
-                add_token_filter(settings.token)
-            self.settings = settings
-            self.token = settings.token
-            client = PlexClient(url, self.token, lock_fields=self.lock_fields)
+            self.start_container(bar.update)
 
-            def is_ready() -> bool:
-                try:
-                    client.get_machine_identifier()
-                except PlexServerError:
-                    return False
-                return True
+    def start_container(self, progress: Optional[Callable[[int], None]] = None) -> None:
+        """Start the container, wait for its answer, and build the client (the work of start_and_wait, without a numbered step).
 
-            self.wait_until(is_ready, self.start_seconds, f"{url} to answer /identity", progress=bar.update)
-            client.check_identity(self.settings.machine_identifier)
-            self.client = client
+        Args:
+            progress: A function that is called with 0 at each poll (default: none)
+
+        Raises:
+            PlexServerError: If the server does not become ready in time, or is another server
+        """
+        # A stopped container publishes no port, so the address is read after the start.
+        # Nothing is sent to the server before the port is checked.
+        self.run_docker(["start", CONTAINER_NAME])
+        url = self.find_address()
+        # The file on the share can show empty bytes after a restart, so read it in the container.
+        settings = parse_server_settings(
+            self.run_docker(["exec", CONTAINER_NAME, "cat", PREFERENCES_IN_CONTAINER]),
+            f"{CONTAINER_NAME}:{PREFERENCES_IN_CONTAINER}",
+        )
+        if settings.token != self.token:
+            add_token_filter(settings.token)
+        self.settings = settings
+        self.token = settings.token
+        # The counts are read from the database file only in the container on the NAS, where the file is on a disk
+        # of the same machine. A file that is read through a network share is not safe for a database in WAL mode.
+        database_file = self.database_dir / DATABASE_FILES["library"] if get_test_host() else None
+        client = PlexClient(
+            url, self.token, lock_fields=self.lock_fields, database_file=database_file, error_reader=self.sqlite_error_lines
+        )
+
+        def is_ready() -> bool:
+            try:
+                client.get_machine_identifier()
+            except PlexServerError:
+                return False
+            return True
+
+        self.wait_until(is_ready, self.start_seconds, f"{url} to answer /identity", progress=progress)
+        client.check_identity(self.settings.machine_identifier)
+        self.client = client
+
+    def restart(self) -> None:
+        """Stop the server, wait for a clean stop, and start it again, with no numbered step.
+
+        The scan step uses it between rounds, so that the memory of the server and of its scanner starts again.
+        The client of the server is replaced (self.client).
+
+        Raises:
+            PlexServerError: If the stop is not clean, or the server does not become ready
+        """
+        show_notice("Restarting the test server", logger)
+        self.stop_container(require_clean=True)
+        self.start_container()
+
+    def started_at(self) -> str:
+        """Read the time at which the container started the last time (Docker, State.StartedAt).
+
+        Returns:
+            The time as Docker writes it. It changes at every start, so a changed value means that someone
+            stopped or recreated the server.
+        """
+        return self.run_docker(["inspect", "--format", START_TIME_FORMAT, CONTAINER_NAME]).strip()
 
     ############################################################################
     ### Empty folder, and the library database out of the stopped server
     ############################################################################
+
+    def sqlite_error_lines(self) -> list[str]:
+        """Read the last errors of SQLite from the log of the test server (newest last).
+
+        Returns:
+            At most SQLITE_ERROR_LINES lines of the log that hold an error of SQLite, from the current log and the
+            rotated logs (an empty list when there are none or the logs cannot be read)
+        """
+        lines: list[str] = []
+        for number in range(0, ROTATED_LOGS + 1):
+            path = self.log_dir / (SERVER_LOG if number == 0 else SERVER_LOG.replace(".log", f".{number}.log"))
+            try:
+                data = path.read_bytes()
+            except OSError:
+                continue
+            found = [line.decode("utf-8", errors="replace") for line in data.splitlines() if SQLITE_ERROR_TEXT in line]
+            lines = found[-SQLITE_ERROR_LINES:]
+            if lines:
+                break
+        return lines
+
+    def check_library_database(self) -> list[str]:
+        """Check the library database of the running test server with the SQLite of Plex, and name each fault.
+
+        The check reads only. A fault is a line such as "row 1452480 missing from index index_name" or
+        "wrong # of entries in index index_name". The check takes several minutes on a large library.
+
+        Returns:
+            The lines of the check, at most INTEGRITY_ROWS faults ("ok" alone when the database has none)
+
+        Raises:
+            PlexServerError: If the command cannot run
+        """
+        output = self.run_docker(["exec", CONTAINER_NAME] + INTEGRITY_CHECK_ARGUMENTS)
+        return [line for line in output.splitlines() if line.strip()]
 
     def make_empty_folder(self) -> str:
         """Make the empty folder in the container that a library is pointed to when it is emptied.
@@ -423,6 +685,18 @@ class ScratchServer:
         """
         self.run_docker(["exec", CONTAINER_NAME, "mkdir", "-p", EMPTY_FOLDER])
         return EMPTY_FOLDER
+
+    def soft_delete_counter(self) -> Optional[SoftDeleteCounter]:
+        """Make the counter of the items that Plex marks as deleted, or None when the log cannot be read.
+
+        Returns:
+            The counter, which starts at the end of the log now
+        """
+        try:
+            return SoftDeleteCounter(self.log_dir)
+        except OSError as e:
+            logger.warning(f"The log of the test server cannot be read ({e}), so the progress of the soft delete is not shown")
+            return None
 
     def fetch_database(self, label: str, dest: Path) -> None:
         """Copy one database out of the stopped server, for the SQL step.

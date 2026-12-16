@@ -281,7 +281,7 @@ def test_a_copy_and_check_is_two_steps(tmp_path):
 ### The ticks of each function that has a progress argument
 ################################################################################
 
-def test_get_items_ticks_the_ids_of_each_batch_also_when_a_batch_is_gone(fake_server, monkeypatch):
+def test_the_answers_of_a_type_tick_the_ids_of_each_batch_also_when_a_batch_is_gone(fake_server, monkeypatch):
     import plex_api
     monkeypatch.setattr(plex_api, "READ_BATCH_SIZE", 2)
     client = PlexClient(fake_server.url, FAKE_TOKEN)
@@ -289,21 +289,22 @@ def test_get_items_ticks_the_ids_of_each_batch_also_when_a_batch_is_gone(fake_se
     def get_container(path, params=None, timeout=30):
         if path.endswith("/3,4"):
             raise PlexServerError("gone", 404)
+        if path.startswith("/library/sections"):
+            return {"totalSize": 5, "Metadata": [{"ratingKey": str(number)} for number in range(1, 6)]}
         return {"Metadata": [{"ratingKey": part} for part in path.rsplit("/", 1)[1].split(",")]}
 
     client.get_container = get_container
-    items, ticks = ticks_of(client.get_items, [1, 2, 3, 4, 5])
-    assert len(items) == 3 and ticks == 5
+    ticks = []
+    items = list(client.iter_item_answers(10, 10, progress=ticks.append))
+    assert len(items) == 3 and sum(ticks) == 5
 
 
 def test_the_read_of_a_library_ticks_every_item_that_the_lists_found(monkeypatch):
     class Client:
-        def list_items(self, section, item_type):
-            return [{"ratingKey": str(item_type * 100 + number)} for number in range(item_type)]
-
-        def get_items(self, ids, progress=None):
-            progress(len(ids))
-            return [{"ratingKey": str(row_id)} for row_id in ids]
+        def iter_item_answers(self, section, item_type, progress=None):
+            for number in range(item_type):
+                yield {"ratingKey": str(item_type * 100 + number)}
+            progress(item_type)
 
     monkeypatch.setattr(lc, "read_item_from_answer", lambda item, item_type, library: SimpleNamespace(
         row_id=int(item["ratingKey"]), locked=set(), item_type=item_type))
@@ -614,3 +615,23 @@ def test_the_sql_step_shows_the_same_steps_when_there_is_nothing_to_do(tmp_path)
     result = rl.run_sql_step(context, [make_target()], [10])
     assert result.deleted == plex_sql.Deletions()
     assert steps_shown() + 6 == rl.SQL_STEPS
+
+
+def test_a_notice_goes_to_the_log_and_not_to_the_terminal(monkeypatch, caplog):
+    import plex_tagger_helper as helper
+    terminal = make_terminal(monkeypatch)
+    with caplog.at_level(logging.INFO):
+        helper.show_notice("scan 1 of 2: /x", logging.getLogger("t"))
+    assert "scan 1 of 2: /x" in caplog.text
+    assert "scan 1 of 2" not in terminal.getvalue()
+
+
+def test_the_terminal_gets_the_errors_and_not_the_warnings_of_a_run(tmp_path, monkeypatch):
+    import plex_tagger_helper as helper
+    seen = {}
+    monkeypatch.setattr(helper.logging, "basicConfig", lambda **kwargs: seen.update(kwargs))
+    helper.setup_logging("INFO", tmp_path / "run.log")
+    console = [h for h in seen["handlers"] if type(h) is logging.StreamHandler]
+    assert len(console) == 1 and console[0].level == logging.ERROR
+    for handler in seen["handlers"]:
+        handler.close()

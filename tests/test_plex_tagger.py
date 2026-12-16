@@ -258,7 +258,7 @@ def test_an_applying_run_stops_loads_starts_stops_and_writes_the_finished_databa
     run_main, base_arguments, source_tree, scratch_setup
 ):
     assert run_main(base_arguments + scratch_setup.arguments) == 0
-    assert scratch_setup.docker.verbs() == ["stop", "start", "context", "port", "exec", "stop"]
+    assert scratch_setup.docker.verbs() == ["stop", "start", "context", "port", "exec", "inspect", "stop"]
     assert "Identity check passed" in source_tree["log"].read_text()
     assert read_report(source_tree) == []
     # The finished databases are in the output folder itself, beside the report, with no subfolder.
@@ -273,7 +273,7 @@ def test_an_applying_run_stops_loads_starts_stops_and_writes_the_finished_databa
 def test_the_docker_commands_all_name_the_test_container(run_main, base_arguments, scratch_setup):
     assert run_main(base_arguments + scratch_setup.arguments) == 0
     for command in scratch_setup.docker.commands:
-        assert command[0] in ("stop", "start", "port", "context", "exec")
+        assert command[0] in ("stop", "start", "port", "context", "exec", "inspect")
         if command[0] != "context":
             assert "plex-test" in command
 
@@ -322,13 +322,18 @@ def test_the_production_port_stops_the_run_before_any_request_and_the_server_is_
     assert scratch_setup.docker.verbs()[-1] == "stop"
 
 
-def test_a_wal_file_after_the_first_stop_stops_the_run_before_the_copy(run_main, base_arguments, source_tree, scratch_setup):
-    scratch_setup.docker.leave_wal_after_stop = True
-    assert run_main(base_arguments + scratch_setup.arguments) == 1
-    assert scratch_setup.docker.verbs() == ["stop"]
-    assert (scratch_setup.database_dir / "com.plexapp.plugins.library.db").read_bytes() != (
+def test_files_that_a_killed_server_left_do_not_stop_the_next_run_and_are_removed_by_the_copy(
+    run_main, base_arguments, source_tree, scratch_setup
+):
+    for suffix in ("-wal", "-shm"):
+        (scratch_setup.database_dir / ("com.plexapp.plugins.library.db" + suffix)).write_bytes(b"leftover")
+    run_main(base_arguments + scratch_setup.arguments)
+    assert scratch_setup.docker.verbs()[:2] == ["stop", "start"]
+    assert (scratch_setup.database_dir / "com.plexapp.plugins.library.db").read_bytes() == (
         source_tree["data"] / "com.plexapp.plugins.library.db"
     ).read_bytes()
+    assert not (scratch_setup.database_dir / "com.plexapp.plugins.library.db-shm").exists()
+    assert "databases are not complete" in source_tree["log"].read_text()
 
 
 def test_old_finished_databases_are_removed_at_the_start_of_an_applying_run(
@@ -507,3 +512,88 @@ def test_a_wrong_value_of_locks_is_a_usage_error(monkeypatch):
     with pytest.raises(SystemExit) as stop:
         plex_tagger.parse_arguments()
     assert stop.value.code == 2
+
+
+def test_poll_seconds_is_30_by_default_and_accepts_any_positive_integer(monkeypatch):
+    monkeypatch.setattr(sys, "argv", ["plex_tagger.py", "--dry-run"] + LIBRARY_OPTIONS)
+    assert plex_tagger.parse_arguments().poll_seconds == 30
+    for value in ("1", "600", "86400"):
+        monkeypatch.setattr(sys, "argv", ["plex_tagger.py", "--dry-run", "--poll-seconds", value] + LIBRARY_OPTIONS)
+        assert plex_tagger.parse_arguments().poll_seconds == int(value)
+
+
+def test_a_poll_seconds_that_is_not_a_positive_integer_is_a_usage_error(monkeypatch):
+    for value in ("0", "-5", "ten", "1.5"):
+        monkeypatch.setattr(sys, "argv", ["plex_tagger.py", "--dry-run", "--poll-seconds", value] + LIBRARY_OPTIONS)
+        with pytest.raises(SystemExit) as stop:
+            plex_tagger.parse_arguments()
+        assert stop.value.code == 2
+
+
+################################################################################
+### The explanation of an error of the Plex database
+################################################################################
+
+class FakeCheckedServer:
+    def __init__(self, lines, faults, fails=False):
+        self.lines, self.faults, self.fails = lines, faults, fails
+
+    def sqlite_error_lines(self):
+        return self.lines
+
+    def check_library_database(self):
+        if self.fails:
+            raise plex_tagger.PlexServerError("docker failed")
+        return self.faults
+
+
+def test_the_explanation_logs_the_lines_of_plex_and_the_faults_of_the_check_as_errors(caplog):
+    server = FakeCheckedServer(["SQLITE3:0x208, 779, index corruption"], ["row 1452480 missing from index index_x"])
+    with caplog.at_level("ERROR"):
+        plex_tagger.explain_server_error(server)
+    messages = [record.getMessage() for record in caplog.records]
+    assert "Plex log: SQLITE3:0x208, 779, index corruption" in messages
+    assert "Plex SQLite check: row 1452480 missing from index index_x" in messages
+    assert all(record.levelname == "ERROR" for record in caplog.records)
+
+
+def test_the_explanation_never_raises_when_the_check_fails(caplog):
+    with caplog.at_level("ERROR"):
+        plex_tagger.explain_server_error(FakeCheckedServer([], [], fails=True))
+    assert "could not run: docker failed" in caplog.text
+
+
+def test_a_run_that_stops_with_a_500_explains_the_error_before_it_stops_the_server(monkeypatch, tmp_path):
+    order = []
+
+    class Scratch:
+        def stop(self, require_clean=True):
+            order.append("stop")
+
+        def load_databases(self, sources):
+            raise plex_tagger.PlexServerError("PUT failed: 500", 500)
+
+    monkeypatch.setattr(plex_tagger, "explain_server_error", lambda scratch: order.append("explain"))
+    monkeypatch.setattr(plex_tagger, "remove_finished_databases", lambda folder: None)
+    context = type("Context", (), {"paths": {"library": 1, "blobs": 2, "catalog": 3}})()
+    with pytest.raises(plex_tagger.PlexServerError):
+        plex_tagger.run_on_scratch_server(context, Scratch(), tmp_path / "r.csv", tmp_path)
+    assert order == ["stop", "explain", "stop"]
+
+
+def test_a_run_that_stops_with_another_status_does_not_run_the_check(monkeypatch, tmp_path):
+    order = []
+
+    class Scratch:
+        def stop(self, require_clean=True):
+            order.append("stop")
+
+        def load_databases(self, sources):
+            raise plex_tagger.PlexServerError("not found", 404)
+
+    monkeypatch.setattr(plex_tagger, "explain_server_error", lambda scratch: order.append("explain"))
+    monkeypatch.setattr(plex_tagger, "remove_finished_databases", lambda folder: None)
+    context = type("Context", (), {"paths": {"library": 1, "blobs": 2, "catalog": 3}})()
+    with pytest.raises(plex_tagger.PlexServerError):
+        plex_tagger.run_on_scratch_server(context, Scratch(), tmp_path / "r.csv", tmp_path)
+    assert order == ["stop", "stop"]
