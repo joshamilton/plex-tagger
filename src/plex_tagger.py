@@ -55,6 +55,27 @@ logger = logging.getLogger(__name__)
 ### Command-line arguments
 ################################################################################
 
+def positive_integer(text: str) -> int:
+    """Read a whole number of 1 or more, for an option.
+
+    Args:
+        text: The text of the option
+
+    Returns:
+        The number
+
+    Raises:
+        argparse.ArgumentTypeError: If the text is not a whole number of 1 or more
+    """
+    try:
+        number = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a whole number") from None
+    if number < 1:
+        raise argparse.ArgumentTypeError(f"{text!r} is not 1 or more")
+    return number
+
+
 def parse_arguments() -> argparse.Namespace:
     """Parse command-line arguments.
 
@@ -155,6 +176,14 @@ def parse_arguments() -> argparse.Namespace:
         "field that is locked, whoever locked it (default: on)",
     )
     parser.add_argument(
+        "--poll-seconds",
+        type=positive_integer,
+        default=30,
+        metavar="N",
+        help="Seconds between two reads of the library while Plex works (default: 30). Use a large value, "
+        "for example 600, on a long production run",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Copy the newest databases, read them, and write the report; start no server and change "
@@ -246,7 +275,8 @@ def run_on_scratch_server(context: RunContext, scratch: ScratchServer, report_pa
         True if no step failed and the finished databases are written
     """
     remove_finished_databases(finished_dir)
-    scratch.stop()
+    # The databases of the server are replaced next, so files that a killed server left do not matter.
+    scratch.stop(require_clean=False)
     try:
         scratch.load_databases({label: context.paths[label] for label in DATABASE_FILES})
         scratch.start_and_wait()
@@ -256,7 +286,7 @@ def run_on_scratch_server(context: RunContext, scratch: ScratchServer, report_pa
     except BaseException:
         # Leave no server running on a half-finished run. Keep the first error.
         try:
-            scratch.stop()
+            scratch.stop(require_clean=False)
         except Exception as e:
             logger.error(f"The test server could not be stopped: {e}")
         raise

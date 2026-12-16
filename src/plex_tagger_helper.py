@@ -230,6 +230,20 @@ def step_note(description: str, message: str) -> None:
         tqdm.write(format_description(label, description) + message, file=sys.stderr)
 
 
+def show_notice(message: str, log: Optional[logging.Logger] = None) -> None:
+    """Write one line to the log and, when the output is a terminal, above the progress bar.
+
+    Use it for a wait that makes no progress by itself, so that the screen says what the run is doing.
+
+    Args:
+        message: The text of the line
+        log: The logger of the module that writes the line (default: the logger of this module)
+    """
+    (log or logger).info(message)
+    if sys.stderr.isatty():
+        tqdm.write(message, file=sys.stderr)
+
+
 @contextlib.contextmanager
 def step_or_note(description: str, total: int, unit: str, note: str) -> Iterator[Optional[tqdm]]:
     """Make one numbered step: a bar when there is something to do, a one-line note when there is not.

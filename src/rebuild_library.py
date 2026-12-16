@@ -28,6 +28,8 @@ import collections
 import logging
 import time
 import unicodedata
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeoutError
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
@@ -56,6 +58,7 @@ from plex_tagger_helper import (
     check_database,
     complete_bar,
     copy_file,
+    show_notice,
     step_bar,
     step_or_note,
 )
@@ -71,6 +74,11 @@ TEST_LIBRARY_PREFIX = "rebuild-test-"
 # Waits, in seconds. A scan of 16,000 FLAC tracks takes an hour, and emptying takes minutes.
 FIRST_WAIT_SECONDS = 10
 POLL_SECONDS = 30
+# A poll that fails is tried again after RETRY_SECONDS. Once a scan or an emptying is near its end, the polls are
+# at most QUIET_POLL_SECONDS apart, so a long --poll-seconds does not add whole intervals to the end of a step.
+RETRY_SECONDS = 30
+QUIET_POLL_SECONDS = 30
+POLL_FAILURE_SECONDS = 1800
 QUIET_POLLS = 3
 ZERO_STABLE_SECONDS = 120
 COUNT_STABLE_SECONDS = 300
@@ -538,13 +546,98 @@ def read_counts(client: PlexClient, section: int) -> tuple[int, int, int]:
     )
 
 
-def wait_for_scan(client: PlexClient, section: int, what: str, expect_items: bool = True, bar: Optional[tqdm] = None) -> None:
+class PollTolerance:
+    """Allow polls of the library to fail for a while, one object for each wait.
+
+    A poll only reads, so a poll that fails is skipped. The wait must not count it as quiet, as zero, or as unchanged.
+    A series of failed polls that lasts POLL_FAILURE_SECONDS stops the wait, and so does an answer with an
+    HTTP status other than 503 (a 400 or 404 is not a slow server).
+    """
+
+    def __init__(self) -> None:
+        """Start with no failed poll."""
+        self.first_failure: Optional[float] = None
+
+    def failed(self, error: PlexServerError, what: str) -> None:
+        """Note a failed poll.
+
+        Args:
+            error: The error of the poll
+            what: What is waited for, for the log
+
+        Raises:
+            PlexServerError: The error itself, when it has an HTTP status other than 503, or when the series
+                of failed polls is POLL_FAILURE_SECONDS old
+        """
+        if error.status_code is not None and error.status_code != 503:
+            raise error
+        now = clock()
+        if self.first_failure is None:
+            self.first_failure = now
+        seconds = now - self.first_failure
+        if seconds >= POLL_FAILURE_SECONDS:
+            raise error
+        logger.warning(f"{what}: a poll failed ({error}); it is tried again in {RETRY_SECONDS} seconds ({seconds:.0f} seconds since the first failure)")
+
+    def succeeded(self) -> None:
+        """End the series of failed polls."""
+        self.first_failure = None
+
+
+def set_folders_and_wait(
+    client: PlexClient, section: int, folders: list[str], what: str, on_poll: Optional[Callable[[], None]] = None,
+    poll_seconds: float = POLL_SECONDS,
+) -> None:
+    """Set the folders of a library and wait until Plex answers the call.
+
+    Plex does part of the work inside the call. On a library of 224,226 tracks, setting an empty folder took about
+    20 minutes (about 190 items per second marked as deleted) before Plex answered, and a client that gave up after
+    30 seconds stopped the run (tested, docs/plex-access.md, section 3, item 10). The call runs in a background
+    thread with the timeout of the emptying wait. The main thread calls on_poll at every poll, so the bar of the
+    step moves.
+
+    Args:
+        client: The client of the test server
+        section: The Plex section id
+        folders: The absolute folders of the library
+        what: The library, for the log
+        on_poll: A function that sets the bar (default: none). A Plex error in it is logged and ignored.
+        poll_seconds: The seconds between two calls of on_poll (default: POLL_SECONDS)
+
+    Raises:
+        PlexServerError: If Plex answers the call with an error status
+    """
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(client.set_section_folders, section, folders, EMPTY_TIMEOUT_SECONDS)
+        while True:
+            try:
+                future.result(timeout=poll_seconds)
+                return
+            except FutureTimeoutError:
+                pass
+            except PlexServerError as e:
+                if e.status_code is not None:
+                    raise
+                logger.warning(f"{what}: the call that sets the folders got no answer ({e}); the waits that follow decide what happens next")
+                return
+            if on_poll is not None:
+                try:
+                    on_poll()
+                except PlexServerError as e:
+                    logger.info(f"{what}: a count failed while the folders were set: {e}")
+
+
+def wait_for_scan(
+    client: PlexClient, section: int, what: str, expect_items: bool = True, bar: Optional[tqdm] = None,
+    poll_seconds: float = POLL_SECONDS, count_analyzed: Optional[Callable[[], int]] = None,
+) -> None:
     """Wait until a library has finished scanning.
 
     The field refreshing of the library is true while it scans (tested). The wait starts
     with a pause, because the field is not true at once, and it ends after several polls
     in a row that show no scan. A library that is created while another one scans can
     stay empty, so when it is still empty after the first pause the scan is started again.
+    A poll that fails is skipped and tried again (PollTolerance).
 
     Args:
         client: The client of the test server
@@ -552,19 +645,50 @@ def wait_for_scan(client: PlexClient, section: int, what: str, expect_items: boo
         what: What is scanned, for the log
         expect_items: True when the scan must find items
         bar: A progress bar to set to the number of tracks that the library holds, or None
+        poll_seconds: The seconds between two polls while the library scans. After a poll that shows no scan the
+            polls are at most QUIET_POLL_SECONDS apart.
+        count_analyzed: A function that gives the number of tracks that Plex has analyzed, or None for no
+            progress of the analysis. After the scan has found all tracks (the track count is the same in two
+            polls) Plex analyzes them, and the library keeps refreshing until that is done. The bar then starts
+            again with the number of tracks as its total, and the log shows the progress and the time left.
 
     Raises:
-        PlexServerError: If the scan does not end in time
+        PlexServerError: If the scan does not end in time, or the polls keep failing
     """
     deadline = clock() + SCAN_TIMEOUT_SECONDS
     sleep(FIRST_WAIT_SECONDS)
     quiet = 0
     forced = False
+    tolerance = PollTolerance()
+    last_tracks: Optional[int] = None
+    analysis: Optional[AnalysisClock] = None
     while True:
-        refreshing = client.section_is_refreshing(section)
-        counts = read_counts(client, section)
-        show_progress(bar, counts[2])
-        logger.info(f"{what}: {'scanning' if refreshing else 'quiet'}; {counts[0]} artists, {counts[1]} albums, {counts[2]} tracks")
+        try:
+            refreshing = client.section_is_refreshing(section)
+            counts = read_counts(client, section)
+            analyzed = None
+            if count_analyzed is not None and refreshing and counts[2] and counts[2] == last_tracks:
+                analyzed = count_analyzed()
+        except PlexServerError as e:
+            tolerance.failed(e, what)
+            if clock() > deadline:
+                raise PlexServerError(f"{what}: the scan did not end in {SCAN_TIMEOUT_SECONDS // 3600} hours") from None
+            sleep(RETRY_SECONDS)
+            continue
+        tolerance.succeeded()
+        last_tracks = counts[2]
+        if analyzed is not None:
+            if analysis is None:
+                analysis = AnalysisClock(counts[2], analyzed, clock())
+                start_analysis_bar(bar, counts[2])
+            if bar is not None and analysis.total != counts[2]:
+                bar.total = counts[2]
+            analysis.total = counts[2]
+            show_progress(bar, analyzed)
+            logger.info(f"{what}: {analysis.describe(analyzed, clock())}")
+        else:
+            show_progress(bar, counts[2])
+            logger.info(f"{what}: {'scanning' if refreshing else 'quiet'}; {counts[0]} artists, {counts[1]} albums, {counts[2]} tracks")
         if refreshing:
             quiet = 0
         else:
@@ -579,7 +703,59 @@ def wait_for_scan(client: PlexClient, section: int, what: str, expect_items: boo
                 return
         if clock() > deadline:
             raise PlexServerError(f"{what}: the scan did not end in {SCAN_TIMEOUT_SECONDS // 3600} hours")
-        sleep(POLL_SECONDS)
+        sleep(poll_seconds if refreshing else min(poll_seconds, QUIET_POLL_SECONDS))
+
+
+class AnalysisClock:
+    """The progress of the analysis that Plex runs after a scan: the tracks done, the rate, and the time left."""
+
+    def __init__(self, total: int, first_done: int, started_at: float) -> None:
+        """
+        Args:
+            total: The number of tracks to analyze
+            first_done: The number of tracks that were analyzed when the analysis was first seen
+            started_at: The clock time of that first reading
+        """
+        self.total = total
+        self.first_done = first_done
+        self.started_at = started_at
+
+    def describe(self, done: int, now: float) -> str:
+        """Write the line of the log: the tracks done, the percent, the rate, and the time left.
+
+        Args:
+            done: The number of tracks that are analyzed now
+            now: The clock time of this reading
+
+        Returns:
+            The text, for example "analyzing; 9559 of 17631 tracks (54%), 8.5 per second, about 16 minutes left"
+        """
+        percent = 100 * done // self.total if self.total else 100
+        text = f"analyzing; {done} of {self.total} tracks ({percent}%)"
+        if done >= self.total:
+            return text + ", all tracks are analyzed; waiting for Plex to finish"
+        seconds = now - self.started_at
+        rate = (done - self.first_done) / seconds if seconds > 0 else 0
+        if rate <= 0:
+            return text + ", no rate yet"
+        seconds_left = (self.total - done) / rate
+        if seconds_left < 60:
+            count = max(1, round(seconds_left))
+            left = f"{count} second{'s' if count != 1 else ''}"
+        else:
+            minutes = round(seconds_left / 60)
+            left = f"{minutes} minute{'s' if minutes != 1 else ''}"
+        return text + f", {rate:.1f} per second, about {left} left"
+
+
+def start_analysis_bar(bar: Optional[tqdm], total: int) -> None:
+    """Start the bar again for the analysis: zero tracks done, the time used from zero, and "Analyzing" in the text."""
+    if bar is None:
+        return
+    bar.reset(total=total)
+    description = getattr(bar, "desc", "")
+    if description:
+        bar.set_description_str(description.replace("Scanning", "Analyzing", 1))
 
 
 def show_progress(bar: Optional[tqdm], tracks: int) -> None:
@@ -590,10 +766,13 @@ def show_progress(bar: Optional[tqdm], tracks: int) -> None:
         bar.refresh()
 
 
-def wait_for_empty(client: PlexClient, section: int, what: str, bar: Optional[tqdm] = None) -> None:
+def wait_for_empty(
+    client: PlexClient, section: int, what: str, bar: Optional[tqdm] = None, poll_seconds: float = POLL_SECONDS
+) -> None:
     """Wait until a library has no artists, albums, or tracks, and stays empty.
 
     emptyTrash runs past the timeout of the client and ends in the background (tested).
+    A poll that fails is skipped and tried again (PollTolerance).
 
     Args:
         client: The client of the test server
@@ -601,14 +780,25 @@ def wait_for_empty(client: PlexClient, section: int, what: str, bar: Optional[tq
         what: What is emptied, for the log
         bar: A progress bar whose total is the number of tracks that the library held. It is set to the
             number of tracks that are gone. Default: none.
+        poll_seconds: The seconds between two polls while the library holds items. Once it is empty the
+            polls are at most QUIET_POLL_SECONDS apart.
 
     Raises:
-        PlexServerError: If the library is not empty in time
+        PlexServerError: If the library is not empty in time, or the polls keep failing
     """
     deadline = clock() + EMPTY_TIMEOUT_SECONDS
     empty_since: Optional[float] = None
+    tolerance = PollTolerance()
     while True:
-        counts = read_counts(client, section)
+        try:
+            counts = read_counts(client, section)
+        except PlexServerError as e:
+            tolerance.failed(e, what)
+            if clock() > deadline:
+                raise PlexServerError(f"{what}: the library was not empty after {EMPTY_TIMEOUT_SECONDS // 3600} hours") from None
+            sleep(RETRY_SECONDS)
+            continue
+        tolerance.succeeded()
         logger.info(f"{what}: {counts[0]} artists, {counts[1]} albums, {counts[2]} tracks left")
         if bar is not None:
             show_progress(bar, (getattr(bar, "total", None) or 0) - counts[2])
@@ -620,37 +810,61 @@ def wait_for_empty(client: PlexClient, section: int, what: str, bar: Optional[tq
             empty_since = None
         if clock() > deadline:
             raise PlexServerError(f"{what}: the library was not empty after {EMPTY_TIMEOUT_SECONDS // 3600} hours")
-        sleep(POLL_SECONDS)
+        sleep(min(poll_seconds, QUIET_POLL_SECONDS) if counts == (0, 0, 0) else poll_seconds)
 
 
-def wait_for_stable_counts(client: PlexClient, section: int, what: str, bar: Optional[tqdm] = None) -> tuple[int, int, int]:
+def wait_for_stable_counts(
+    client: PlexClient, section: int, what: str, bar: Optional[tqdm] = None, poll_seconds: float = POLL_SECONDS
+) -> tuple[int, int, int]:
     """Wait until the counts of a library do not change for several minutes.
+
+    The counts only grow after a scan, so two equal reads with no change between them are enough. A poll that
+    fails is skipped and tried again (PollTolerance), and its time counts as time without a change only
+    when a later poll shows the same counts.
 
     Args:
         client: The client of the test server
         section: The Plex section id
         what: The library, for the log
         bar: A progress bar to set to the number of tracks that the library holds, or None
+        poll_seconds: The most seconds between two polls (the wait is short, so it never sleeps longer than
+            QUIET_POLL_SECONDS)
 
     Returns:
         The counts
 
     Raises:
-        PlexServerError: If the counts keep changing
+        PlexServerError: If the counts keep changing, or the polls keep failing
     """
     deadline = clock() + SCAN_TIMEOUT_SECONDS
-    last = read_counts(client, section)
+    tolerance = PollTolerance()
+    last: Optional[tuple[int, int, int]] = None
     changed_at = clock()
-    while clock() - changed_at < COUNT_STABLE_SECONDS:
-        sleep(POLL_SECONDS)
-        counts = read_counts(client, section)
-        if counts != last:
+    while True:
+        try:
+            counts = read_counts(client, section)
+        except PlexServerError as e:
+            tolerance.failed(e, what)
+            sleep(RETRY_SECONDS)
+            continue
+        tolerance.succeeded()
+        if last is None or counts != last:
+            if last is None:
+                show_notice(f"{what}: the scan has ended; waiting {COUNT_STABLE_SECONDS} seconds for the counts to stay the same", logger)
+            else:
+                show_progress(bar, counts[2])
+                show_notice(
+                    f"{what}: {counts[0]} artists, {counts[1]} albums, {counts[2]} tracks (the counts changed, so the wait of "
+                    f"{COUNT_STABLE_SECONDS} seconds starts again)", logger
+                )
             last, changed_at = counts, clock()
-            show_progress(bar, counts[2])
-            logger.info(f"{what}: {counts[0]} artists, {counts[1]} albums, {counts[2]} tracks")
+        elif clock() - changed_at >= COUNT_STABLE_SECONDS:
+            return last
+        else:
+            logger.info(f"{what}: settling; the counts are unchanged for {int(clock() - changed_at)} of {COUNT_STABLE_SECONDS} seconds")
         if clock() > deadline:
             raise PlexServerError(f"{what}: the counts did not settle")
-    return last
+        sleep(min(poll_seconds, QUIET_POLL_SECONDS))
 
 ################################################################################
 ### The empty step and the scan step: empty the library and scan it again
@@ -674,6 +888,7 @@ def empty_library(context: RunContext, target: Target) -> list[str]:
         PlexServerError: If a call fails or a wait ends
     """
     client = context.client
+    poll_seconds = context.args.poll_seconds
     section = client.find_section(target.section)
     if section is None:
         raise PlexServerError(f"The test server has no library {target.section} ({target.name})")
@@ -683,10 +898,14 @@ def empty_library(context: RunContext, target: Target) -> list[str]:
     ) as bar:
         logger.info(f"{target.name}: the library has {len(recorded)} folder(s); it is emptied")
         empty_folder = context.scratch.make_empty_folder()
-        client.set_section_folders(target.section, [empty_folder])
-        wait_for_scan(client, target.section, f"{target.name} (empty folder)", expect_items=False)
+        set_folders_and_wait(
+            client, target.section, [empty_folder], target.name,
+            on_poll=lambda: show_progress(bar, (getattr(bar, "total", None) or 0) - client.count_items(target.section, TRACK_TYPE)),
+            poll_seconds=poll_seconds,
+        )
+        wait_for_scan(client, target.section, f"{target.name} (empty folder)", expect_items=False, poll_seconds=poll_seconds)
         client.empty_trash(target.section)
-        wait_for_empty(client, target.section, target.name, bar=bar)
+        wait_for_empty(client, target.section, target.name, bar=bar, poll_seconds=poll_seconds)
     return recorded
 
 
@@ -702,12 +921,20 @@ def scan_library(context: RunContext, target: Target, folders: list[str]) -> tup
         The counts of artists, albums, and tracks when they have settled
     """
     client = context.client
+    poll_seconds = context.args.poll_seconds
     all_folders = folders + [folder for folder in target.extra_folders if folder not in folders]
     with step_bar(f"Scanning {target.name}", len(target.expected.tracks), "track") as bar:
         logger.info(f"{target.name}: the folders are set again ({len(all_folders)} folder(s)); the library scans")
-        client.set_section_folders(target.section, all_folders)
-        wait_for_scan(client, target.section, target.name, bar=bar)
-        counts = wait_for_stable_counts(client, target.section, target.name, bar=bar)
+        set_folders_and_wait(
+            client, target.section, all_folders, target.name,
+            on_poll=lambda: show_progress(bar, client.count_items(target.section, TRACK_TYPE)),
+            poll_seconds=poll_seconds,
+        )
+        wait_for_scan(
+            client, target.section, target.name, bar=bar, poll_seconds=poll_seconds,
+            count_analyzed=lambda: client.count_analyzed_tracks(target.section),
+        )
+        counts = wait_for_stable_counts(client, target.section, target.name, bar=bar, poll_seconds=poll_seconds)
         complete_bar(bar)
     return counts
 
@@ -725,13 +952,17 @@ def create_test_library(context: RunContext, target: Target) -> tuple[int, int, 
         The counts when they have settled
     """
     client = context.client
+    poll_seconds = context.args.poll_seconds
     if any(section["title"] == target.name for section in client.list_sections()):
         raise PlexServerError(f"The test server already has a library named {target.name}")
     with step_bar(f"Scanning {target.name}", len(target.expected.tracks), "track") as bar:
         target.section = client.create_music_section(target.name, target.all_folders())
         logger.info(f"{target.name}: made as library {target.section}; it scans")
-        wait_for_scan(client, target.section, target.name, bar=bar)
-        counts = wait_for_stable_counts(client, target.section, target.name, bar=bar)
+        wait_for_scan(
+            client, target.section, target.name, bar=bar, poll_seconds=poll_seconds,
+            count_analyzed=lambda: client.count_analyzed_tracks(target.section),
+        )
+        counts = wait_for_stable_counts(client, target.section, target.name, bar=bar, poll_seconds=poll_seconds)
         complete_bar(bar)
     return counts
 

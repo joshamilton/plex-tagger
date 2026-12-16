@@ -313,10 +313,19 @@ class ScratchServer:
     ### Stop, load, start
     ############################################################################
 
-    def folder_is_clean(self) -> bool:
-        """Say whether the databases folder holds exactly the two database files.
+    def leftover_names(self) -> list[str]:
+        """List the files in the databases folder that are not one of the two database files.
 
         The folders that Synology makes for its own index (@eaDir, @tmp) are not counted. They are not from Plex.
+
+        Returns:
+            The sorted names, for example the -wal and -shm files that a killed server leaves
+        """
+        names = {path.name for path in self.database_dir.iterdir() if not path.name.startswith(SYNOLOGY_SYSTEM_PREFIX)}
+        return sorted(names - set(DATABASE_FILES.values()))
+
+    def folder_is_clean(self) -> bool:
+        """Say whether the databases folder holds exactly the two database files.
 
         Returns:
             True after a clean stop
@@ -324,20 +333,43 @@ class ScratchServer:
         names = {path.name for path in self.database_dir.iterdir() if not path.name.startswith(SYNOLOGY_SYSTEM_PREFIX)}
         return names == set(DATABASE_FILES.values())
 
-    def stop(self) -> None:
-        """Stop the server cleanly and wait until only the two database files are left.
+    def stop(self, require_clean: bool = True) -> None:
+        """Stop the server and, by default, wait until only the two database files are left.
 
         This is one numbered step. Its bar shows the time used.
 
+        A server that does not end within the stop time of Docker is killed, and a killed server leaves -wal and
+        -shm files that never go away (seen on a library of 224,226 tracks, while a request ran for 20 minutes).
+        Use require_clean=False where the databases of the server are not used afterward: after a failed step, and
+        at the start of a run (load_databases removes the files and replaces both databases).
+
+        Args:
+            require_clean: True to wait for a clean folder and fail when it does not come. False to look once, log
+                a warning that names the leftover files, and go on.
+
         Raises:
-            PlexServerError: If Docker fails, or other files (such as -wal) remain
+            PlexServerError: If Docker fails, or (with require_clean) other files such as -wal remain
         """
         with step_bar("Stopping the test server") as bar:
             self.run_docker(["stop", "-t", str(STOP_TIMEOUT_SECONDS), CONTAINER_NAME])
-            self.wait_until(
-                self.folder_is_clean, self.settle_seconds,
-                f"a clean stop (only the two database files in {self.database_dir})", progress=bar.update,
-            )
+            if require_clean:
+                try:
+                    self.wait_until(
+                        self.folder_is_clean, self.settle_seconds,
+                        f"a clean stop (only the two database files in {self.database_dir})", progress=bar.update,
+                    )
+                except PlexServerError as e:
+                    leftovers = ", ".join(self.leftover_names()) or "none (a database file is missing)"
+                    raise PlexServerError(
+                        f"{e}. These other files are there: {leftovers}. A server that Docker kills leaves -wal and -shm files"
+                    ) from None
+            elif not self.folder_is_clean():
+                leftovers = ", ".join(self.leftover_names()) or "none (a database file is missing)"
+                logger.warning(
+                    f"The test server is stopped, but its databases are not complete. These other files are in "
+                    f"{self.database_dir}: {leftovers}. The next run removes them when it loads the databases"
+                )
+                return
         logger.info("The test server is stopped, and its databases are complete")
 
     def load_databases(self, sources: dict[str, Path]) -> None:

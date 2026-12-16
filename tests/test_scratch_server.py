@@ -246,6 +246,36 @@ def test_a_wal_file_that_stays_after_the_stop_fails_the_run(server_folder, fake_
     assert clock.now >= 120
 
 
+def test_the_error_of_a_stop_with_a_wal_file_names_the_file(server_folder, fake_server):
+    server, _, _ = make_server(server_folder, fake_server, leave_wal_after_stop=True)
+    with pytest.raises(PlexServerError, match="com.plexapp.plugins.library.db-wal"):
+        server.stop()
+
+
+def test_a_stop_that_does_not_need_a_clean_folder_returns_with_a_warning_and_does_not_wait(
+    server_folder, fake_server, caplog
+):
+    server, docker, clock = make_server(server_folder, fake_server, leave_wal_after_stop=True)
+    server.stop(require_clean=False)
+    assert docker.commands == [["stop", "-t", "60", "plex-test"]]
+    assert clock.now == 0
+    assert "com.plexapp.plugins.library.db-wal" in caplog.text
+    assert "removes them when it loads the databases" in caplog.text
+
+
+def test_a_stop_that_does_not_need_a_clean_folder_says_nothing_when_the_folder_is_clean(server_folder, fake_server, caplog):
+    server, _, _ = make_server(server_folder, fake_server)
+    server.stop(require_clean=False)
+    assert "not complete" not in caplog.text
+
+
+def test_the_leftover_names_do_not_include_the_database_files_or_the_folders_of_synology(server_folder, fake_server):
+    (server_folder.database_dir / "@eaDir").mkdir()
+    (server_folder.database_dir / "com.plexapp.plugins.library.db-shm").write_bytes(b"x")
+    server, _, _ = make_server(server_folder, fake_server)
+    assert server.leftover_names() == ["com.plexapp.plugins.library.db-shm"]
+
+
 def test_a_folder_that_synology_makes_does_not_fail_the_stop(server_folder, fake_server):
     (server_folder.database_dir / "@eaDir").mkdir()
     server, docker, _ = make_server(server_folder, fake_server)

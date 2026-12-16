@@ -322,13 +322,18 @@ def test_the_production_port_stops_the_run_before_any_request_and_the_server_is_
     assert scratch_setup.docker.verbs()[-1] == "stop"
 
 
-def test_a_wal_file_after_the_first_stop_stops_the_run_before_the_copy(run_main, base_arguments, source_tree, scratch_setup):
-    scratch_setup.docker.leave_wal_after_stop = True
-    assert run_main(base_arguments + scratch_setup.arguments) == 1
-    assert scratch_setup.docker.verbs() == ["stop"]
-    assert (scratch_setup.database_dir / "com.plexapp.plugins.library.db").read_bytes() != (
+def test_files_that_a_killed_server_left_do_not_stop_the_next_run_and_are_removed_by_the_copy(
+    run_main, base_arguments, source_tree, scratch_setup
+):
+    for suffix in ("-wal", "-shm"):
+        (scratch_setup.database_dir / ("com.plexapp.plugins.library.db" + suffix)).write_bytes(b"leftover")
+    run_main(base_arguments + scratch_setup.arguments)
+    assert scratch_setup.docker.verbs()[:2] == ["stop", "start"]
+    assert (scratch_setup.database_dir / "com.plexapp.plugins.library.db").read_bytes() == (
         source_tree["data"] / "com.plexapp.plugins.library.db"
     ).read_bytes()
+    assert not (scratch_setup.database_dir / "com.plexapp.plugins.library.db-shm").exists()
+    assert "databases are not complete" in source_tree["log"].read_text()
 
 
 def test_old_finished_databases_are_removed_at_the_start_of_an_applying_run(
@@ -507,3 +512,19 @@ def test_a_wrong_value_of_locks_is_a_usage_error(monkeypatch):
     with pytest.raises(SystemExit) as stop:
         plex_tagger.parse_arguments()
     assert stop.value.code == 2
+
+
+def test_poll_seconds_is_30_by_default_and_accepts_any_positive_integer(monkeypatch):
+    monkeypatch.setattr(sys, "argv", ["plex_tagger.py", "--dry-run"] + LIBRARY_OPTIONS)
+    assert plex_tagger.parse_arguments().poll_seconds == 30
+    for value in ("1", "600", "86400"):
+        monkeypatch.setattr(sys, "argv", ["plex_tagger.py", "--dry-run", "--poll-seconds", value] + LIBRARY_OPTIONS)
+        assert plex_tagger.parse_arguments().poll_seconds == int(value)
+
+
+def test_a_poll_seconds_that_is_not_a_positive_integer_is_a_usage_error(monkeypatch):
+    for value in ("0", "-5", "ten", "1.5"):
+        monkeypatch.setattr(sys, "argv", ["plex_tagger.py", "--dry-run", "--poll-seconds", value] + LIBRARY_OPTIONS)
+        with pytest.raises(SystemExit) as stop:
+            plex_tagger.parse_arguments()
+        assert stop.value.code == 2

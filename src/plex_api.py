@@ -26,6 +26,8 @@ import requests
 ################################################################################
 
 REQUEST_TIMEOUT_SECONDS = 30
+# A count request has to wait for the database work of a scan, so it gets more time (see docs/plex-access.md, section 3, item 10)
+COUNT_TIMEOUT_SECONDS = 180
 
 # The number of items in one fill call or one read of items by id.
 BATCH_SIZE = 100
@@ -315,25 +317,29 @@ class PlexClient:
         except (ValueError, KeyError, TypeError):
             raise PlexServerError(f"The answer of {path} has no MediaContainer") from None
 
-    def list_sections(self) -> list[dict]:
+    def list_sections(self, timeout: float = REQUEST_TIMEOUT_SECONDS) -> list[dict]:
         """List the libraries of the server.
+
+        Args:
+            timeout: The seconds to wait for the answer
 
         Returns:
             One dict for each library, with the keys of the Plex answer ("key", "title", "type",
             "agent", "language", "refreshing", and "Location")
         """
-        return list(self.get_container("/library/sections").get("Directory", []))
+        return list(self.get_container("/library/sections", timeout=timeout).get("Directory", []))
 
-    def find_section(self, section_id: int) -> Optional[dict]:
+    def find_section(self, section_id: int, timeout: float = REQUEST_TIMEOUT_SECONDS) -> Optional[dict]:
         """Find one library of the server.
 
         Args:
             section_id: The Plex section id
+            timeout: The seconds to wait for the answer
 
         Returns:
             The library as in list_sections, or None when the server has no such library
         """
-        for section in self.list_sections():
+        for section in self.list_sections(timeout):
             if int(section["key"]) == section_id:
                 return section
         return None
@@ -350,9 +356,9 @@ class PlexClient:
         Raises:
             PlexServerError: If the library is not on the server
         """
-        section = self.find_section(section_id)
+        section = self.find_section(section_id, COUNT_TIMEOUT_SECONDS)
         if section is None:
-            raise PlexServerError(f"The test server has no library {section_id}")
+            raise PlexServerError(f"The test server has no library {section_id}", 404)
         return bool(section.get("refreshing"))
 
     def count_items(self, section_id: int, item_type: int) -> int:
@@ -368,6 +374,26 @@ class PlexClient:
         container = self.get_container(
             f"/library/sections/{section_id}/all",
             {"type": item_type, "X-Plex-Container-Start": 0, "X-Plex-Container-Size": 0},
+            timeout=COUNT_TIMEOUT_SECONDS,
+        )
+        return int(container.get("totalSize", 0))
+
+    def count_analyzed_tracks(self, section_id: int) -> int:
+        """Count the tracks of a library that Plex has analyzed (tested, docs/plex-access.md, section 3, item 14).
+
+        A track gets its duration (and its audio codec) when Plex analyzes the file. The filter on the duration
+        counts the tracks that have one, whatever their codec. The request does not list the tracks.
+
+        Args:
+            section_id: The Plex section id
+
+        Returns:
+            The number of tracks that are analyzed
+        """
+        container = self.get_container(
+            f"/library/sections/{section_id}/all",
+            {"type": 10, "duration>>": 0, "X-Plex-Container-Start": 0, "X-Plex-Container-Size": 0},
+            timeout=COUNT_TIMEOUT_SECONDS,
         )
         return int(container.get("totalSize", 0))
 
@@ -423,24 +449,28 @@ class PlexClient:
     ### Libraries
     ############################################################################
 
-    def set_section_folders(self, section_id: int, folders: list[str]) -> None:
-        """Replace the folders of a library. The library scans at once (tested).
+    def set_section_folders(self, section_id: int, folders: list[str], timeout: float = REQUEST_TIMEOUT_SECONDS) -> None:
+        """Replace the folders of a library. The library scans (tested).
 
-        The call needs the agent and the language of the library, so they are read first.
+        The call needs the agent and the language of the library, so they are read first. Plex does
+        part of the work inside the call: on a library of 224,226 tracks, setting an empty folder
+        marked about 190 items per second as deleted before it answered (about 20 minutes in all).
 
         Args:
             section_id: The Plex section id
             folders: The absolute folders of the library
+            timeout: The seconds to wait for the answer of the call (default: the timeout of any call)
 
         Raises:
-            PlexServerError: If the library is not on the server or the call fails
+            PlexServerError: If the library is not on the server (status 404) or the call fails
         """
         section = self.find_section(section_id)
         if section is None:
-            raise PlexServerError(f"The test server has no library {section_id}")
+            raise PlexServerError(f"The test server has no library {section_id}", 404)
         self.request(
             "PUT", f"/library/sections/{section_id}",
             {"agent": section["agent"], "language": section["language"], "location": folders},
+            timeout=timeout,
         )
         logger.info(f"Library {section_id}: the folders are now {len(folders)} folder(s)")
 

@@ -46,6 +46,7 @@ Options:
 - `--extra-folders-file FILE` - YAML file with the folders that Plex's own scan skips because their names start with a dot (default: `config/extra-library-folders.yml`).
 - `--test-server-dir DIR` - Folder location of the test server on the NAS. Not used with `--dry-run`.
 - `--locks {on,off}` - `on` (default): lock every field that the utility sets or clears, so that a later scan or edit cannot change it. `off`: lock no field, and unlock every field that is locked, whoever locked it. It is all fields or none.
+- `--poll-seconds N` - A whole number of 1 or more: the seconds between two reads of the library while Plex works (default: 30). Use a large value, on a long production run
 - `--dry-run` - Copy the databases, write the report, and change nothing.
 - `--test-set FILE` - Work on a test library that the utility makes on the test server from the folders in a YAML file (see Testing), instead of on the real library.
 - `--keep-test-library` - With `--test-set`: leave the test library on the test server, so that I can look at it in the web interface. The run also writes the finished databases, which then hold the test library: I never copy them into production.
@@ -105,7 +106,7 @@ The kinds of change (`item_type`) are in this order:
         - the music-tagger catalog of the library (`catalog.db` in the folder `--dir`)
     2.2. Compares the working copies with the catalog, to identify all items requiring changes. With `--dry-run` the run ends here: it writes the report and starts no server.
     2.3. Stops the test server, puts the copies of the databases into it, and starts the test server.
-    2.4. Empties the library and has Plex scan it again.
+    2.4. Empties the library and has Plex scan it again. Takes hours.
     2.5. Matches each scanned track to its catalog row.
     2.6. Renames the artist rows and album rows whose name or title differs from the catalog, merges the artist rows that then have one name, and merges album rows that hold one album folder.
     2.7. Stops the test server, and uses SQL on a copy of its databases: separates album rows that hold more than one album folder, and deletes the play state of the music and every row that points at an item that no longer exists. The step runs on every run. It puts the checked copies back and starts the test server.
@@ -150,6 +151,7 @@ python src/plex_tagger.py \
   --data-dir data/plex_db \
   --catalog-dir data/catalogs \
   --test-server-dir /Volumes/docker/plex-test \
+  --poll-seconds 600 \
   --log-level INFO
 
 # Second run: the Lossy library, from the finished databases of the first run.
@@ -161,6 +163,7 @@ python src/plex_tagger.py \
   --data-dir data/plex_db \
   --catalog-dir data/catalogs \
   --test-server-dir /Volumes/docker/plex-test \
+  --poll-seconds 600 \
   --log-level INFO
 ```
 
@@ -241,7 +244,8 @@ python src/plex_tagger.py \
   --library lossy \
   --plex-library-db /music/Lossless/com.plexapp.plugins.library.db \
   --plex-blobs-db /music/Lossless/com.plexapp.plugins.library.blobs.db \
-  --test-server-dir /volume1/docker/plex-test
+  --test-server-dir /volume1/docker/plex-test \
+  --poll-seconds 600
 ```
 
 I keep the two live runs in `monthly_plex.sh`, next to `monthly_music.sh` on the music share. It stops at the first failure. Start it in the terminal of the attached window, after `monthly_music.sh`:

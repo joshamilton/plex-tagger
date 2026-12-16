@@ -171,6 +171,68 @@ def test_the_folders_of_a_library_that_is_not_there_are_not_set(fake_server):
     assert not [r for r in fake_server.requests if r[0] == "PUT"]
 
 
+def test_the_call_that_sets_the_folders_waits_longer_when_it_is_asked_to(fake_server):
+    import time
+    fake_server.canned[("GET", "/library/sections")] = (200, SECTIONS)
+    fake_server.canned[("PUT", "/library/sections/10")] = (200, None)
+    handler_class = fake_server.server.RequestHandlerClass
+    old = handler_class.do_PUT
+
+    def slow(self):
+        time.sleep(0.6)
+        old(self)
+
+    handler_class.do_PUT = slow
+    try:
+        client = PlexClient(fake_server.url, FAKE_TOKEN)
+        with pytest.raises(PlexServerError, match="no answer in 0.2 seconds"):
+            client.set_section_folders(10, ["/x"], timeout=0.2)
+        client.set_section_folders(10, ["/x"], timeout=5)
+    finally:
+        handler_class.do_PUT = old
+
+
+def test_a_library_that_is_not_there_answers_with_status_404(fake_server):
+    fake_server.canned[("GET", "/library/sections")] = (200, SECTIONS)
+    with pytest.raises(PlexServerError) as caught:
+        PlexClient(fake_server.url, FAKE_TOKEN).set_section_folders(99, ["/x"])
+    assert caught.value.status_code == 404
+
+
+def test_the_counts_and_the_refreshing_check_wait_longer_than_other_calls(fake_server, monkeypatch):
+    import plex_api
+    seen = []
+    original = plex_api.requests.request
+
+    def spy(method, url, **keywords):
+        seen.append((url.rsplit("/", 1)[-1], keywords["timeout"]))
+        return original(method, url, **keywords)
+
+    monkeypatch.setattr(plex_api.requests, "request", spy)
+    fake_server.canned[("GET", "/library/sections")] = (200, SECTIONS)
+    fake_server.canned[("GET", "/library/sections/10/all")] = (200, {"MediaContainer": {"totalSize": 5}})
+    client = PlexClient(fake_server.url, FAKE_TOKEN)
+    client.count_items(10, 10)
+    client.section_is_refreshing(10)
+    client.list_sections()
+    assert seen == [("all", 180), ("sections", 180), ("sections", 30)]
+
+
+def test_analyzed_tracks_are_counted_with_a_filter_on_the_duration(fake_server):
+    fake_server.canned[("GET", "/library/sections/10/all")] = (200, {"MediaContainer": {"size": 0, "totalSize": 82}})
+    assert PlexClient(fake_server.url, FAKE_TOKEN).count_analyzed_tracks(10) == 82
+    assert query_of(fake_server, "GET", "/library/sections/10/all") == {
+        "type": ["10"], "duration>>": ["0"], "X-Plex-Container-Start": ["0"], "X-Plex-Container-Size": ["0"],
+    }
+
+
+def test_a_refreshing_check_of_a_library_that_is_not_there_answers_with_status_404(fake_server):
+    fake_server.canned[("GET", "/library/sections")] = (200, SECTIONS)
+    with pytest.raises(PlexServerError) as caught:
+        PlexClient(fake_server.url, FAKE_TOKEN).section_is_refreshing(99)
+    assert caught.value.status_code == 404
+
+
 def test_a_forced_scan_is_requested(fake_server):
     fake_server.canned[("GET", "/library/sections/10/refresh")] = (200, None)
     PlexClient(fake_server.url, FAKE_TOKEN).scan_section(10)
