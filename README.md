@@ -45,6 +45,7 @@ Options:
 - `--catalog-dir DIR` - Location for the working copy of the catalog database (default: `data/catalogs`).
 - `--extra-folders-file FILE` - YAML file with the folders that Plex's own scan skips because their names start with a dot (default: `config/extra-library-folders.yml`).
 - `--test-server-dir DIR` - Folder location of the test server on the NAS. Not used with `--dry-run`.
+- `--locks {on,off}` - `on` (default): lock every field that the utility sets or clears, so that a later scan or edit cannot change it. `off`: lock no field, and unlock every field that is locked, whoever locked it. It is all fields or none.
 - `--dry-run` - Copy the databases, write the report, and change nothing.
 - `--test-set FILE` - Work on a test library that the utility makes on the test server from the folders in a YAML file (see Testing), instead of on the real library.
 - `--keep-test-library` - With `--test-set`: leave the test library on the test server, so that I can look at it in the web interface. The run also writes the finished databases, which then hold the test library: I never copy them into production.
@@ -71,7 +72,7 @@ Exit codes:
 For each kind of change, it reports a count of the required changes in the library of the run. The columns are:
 
 - `item_type` - the kind of change (see below).
-- `count` - the number of items or rows that the change covers. It is empty for a row that a dry run cannot predict (`artist_title`, `album_title`, `merge_artist`, `merge_album`, `track_title`, `track_number`, `track_disc`, and `lock`).
+- `count` - the number of items or rows that the change covers. It is empty for a row that a dry run cannot predict (`artist_title`, `album_title`, `merge_artist`, `merge_album`, `track_title`, `track_number`, `track_disc`, `lock`, and `unlock`).
 - `method` - `api` or `sql`. It is empty for a row that only reports a problem of the files or the catalog.
 - `status` - `planned` (a dry run, or a change that was not reached), `applied`, `skipped`, or `failed`.
 - `message` - actionable discrepancies between the disk and the catalog that must be fixed before a live run
@@ -87,7 +88,8 @@ The kinds of change (`item_type`) are in this order:
 - `track_artist`, `track_date`, `track_genres`, `album_date`, `album_genres`, `artist_genres` - items that are set from the tags of the catalog
 - `sort_title_track`, `sort_title_album`, `sort_title_artist` - items whose sort title is set to the title
 - `clear_audience_rating`, `clear_collection`, `clear_content_rating`, `clear_country`, `clear_format`, `clear_label`, `clear_mood`, `clear_picture`, `clear_rating`, `clear_similar`, `clear_studio`, `clear_style`, `clear_subformat`, `clear_summary`, and `clear_tagline` - the items that hold a value that must be empty and are made empty. A row is written only when its count is above 0.
-- `lock` - the items that were locked. A dry run cannot count them.
+- `lock` - the items that were locked. It is written with `--locks on`. A dry run cannot count them.
+- `unlock` - the items that held a locked field and were unlocked. It is written with `--locks off`. A dry run cannot count them.
 - `delete_blobs`, `delete_media`, `delete_play_queue_items`, `delete_play_queues`, `delete_settings`, `delete_taggings`, and `delete_views` - the rows that the SQL step deletes
 - `dot_folder`, `missing_track`, and `skipped_track` - discrepancies between the files and the catalog that the run reports and does not change. They are written only when the count is above 0.
 - `check_<name>` - a difference between Plex and the catalog after the changes. A row is written only when its count is above 0. A failed check fails the run.
@@ -269,7 +271,7 @@ The utility skips a track that lacks a four-digit `DATE`, an `ARTIST` tag, or th
 
 ### 1. Track-level tags
 
-Track-level standards are enforced via the tags in the audio files. `music-tagger --catalog` records them in the catalog of each library, and the catalog is the source of truth for Plex. Plex stores these tags on each track. The utility sets each one from the catalog, and locks it, so that a later scan or edit cannot change it:
+Track-level standards are enforced via the tags in the audio files. `music-tagger --catalog` records them in the catalog of each library, and the catalog is the source of truth for Plex. Plex stores these tags on each track. The utility sets each one from the catalog, and with `--locks on` it locks it, so that a later scan or edit cannot change it:
   - `Title`, from `TITLE`. The scan reads it, and the utility sets it on a track where it differs.
   - `Sort Title`, from `TITLE`. Plex makes its own sort title, which drops a leading article and changes accents. The utility sets it to the title.
   - `Track`, from `TRACKNUMBER`. The scan reads it, and the utility sets it on a track where it differs.
@@ -290,7 +292,7 @@ Album-level standards are enforced via the on-disk file and folder structure. `m
 
 Plex builds an album row from the tracks that share an album folder. There is one row for each album folder. The name `[YYYY] ALBUM` is unique for an artist, so folders of one artist with the same `ALBUM` and different years are separate rows. Plex's own scan can put two such folders into one row. The utility merges the extra rows of one folder, and separates rows that hold two folders.
 
-Plex stores these tags on each album. The utility sets each one from the catalog, and locks it:
+Plex stores these tags on each album. The utility sets each one from the catalog, and with `--locks on` it locks it:
   - `Album`, from `ALBUM`, the same on all tracks of the album. The scan reads it, and the utility renames an album row where it differs (one call for each row). The utility takes the `ALBUM` of the first track of the album, so `ALBUM` must be the same on all tracks of an album folder.
   - `Sort Album`, from `ALBUM`.
   - `Originally Available`, from the earliest `DATE` of its tracks (the folder year `[YYYY]`), as January 1 of that year. Plex sets `Year` with it.
@@ -302,7 +304,7 @@ The artist row above the album gives the album its `Artist`. The other tags that
 
 ### 3. Artist-level tags
 
-Plex builds an artist row from the albums of one artist. Plex stores these tags on each artist. The utility sets each one from the catalog, and locks it:
+Plex builds an artist row from the albums of one artist. Plex stores these tags on each artist. The utility sets each one from the catalog, and with `--locks on` it locks it:
   - `Artist`, from `ALBUMARTIST` if the tracks have it, otherwise from `ARTIST`. It equals the name of the artist folder (music-tagger enforces this, and the utility does not read the folder name). A single-artist album has no `ALBUMARTIST`. A compilation has `ALBUMARTIST` equal to the artist folder. The scan builds the row, and the utility renames a row whose name differs from the catalog (one call for each row), and then merges the rows of one name. A row whose albums call for two different names is an error: the utility renames nothing for it.
   - `Sort Artist`, from the artist name.
   - `Genre`, from the union of the genres of its albums.
@@ -325,7 +327,7 @@ The utility works on the test server. The libraries keep their section ids, name
 
 5. Plex's scanner can sometimes put two folders of one artist with the same `ALBUM` tag into one row. No API call can undo that, I must use SQL. The utility stops the test server, moves the tracks to their own rows on a copy of the library database, checks the copy, and starts the server on it. Nothing is changed when a check fails.
 
-6. Fixes what the scan leaves wrong or empty, and locks each field. The utility reads each library first and fixes only rows that differ: 
+6. Fixes what the scan leaves wrong or empty, and with `--locks on` locks each field. With `--locks off` it locks nothing, and as its last calls it unlocks every field that it finds locked. The utility reads each library first and fixes only rows that differ: 
  - the title, the track number, and the disc number of each track (`TITLE`, `TRACKNUMBER`, and `DISCNUMBER`, through the Plex API in batches of 100 tracks with one value; no disc number clears the disc)
  - the year and date of each track (its own `DATE`, January 1)
  - the date of each album (the earliest `DATE` of its tracks, January 1)

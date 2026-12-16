@@ -341,3 +341,32 @@ def test_the_token_filter_removes_the_token_from_messages_and_tracebacks(tmp_pat
     text = log_file.read_text()
     assert FAKE_TOKEN not in text
     assert text.count("[token removed]") == 3
+
+
+def off_query(fake_server, call):
+    fake_server.canned[("PUT", "/library/sections/10/all")] = (200, None)
+    call(PlexClient(fake_server.url, FAKE_TOKEN, lock_fields=False))
+    return query_of(fake_server, "PUT", "/library/sections/10/all")
+
+
+@pytest.mark.parametrize("call, name", [
+    (lambda client: client.set_date(10, 10, [1], "1999-01-01"), "originallyAvailableAt"),
+    (lambda client: client.set_genres(10, 9, [1], ["Rock"]), "genre"),
+    (lambda client: client.remove_tag(10, 10, [1], "mood", "Calm"), "mood"),
+    (lambda client: client.clear_value(10, 9, [1], "summary"), "summary"),
+    (lambda client: client.set_track_artist(10, [1], "A"), "originalTitle"),
+    (lambda client: client.set_disc(10, [1], 2), "absoluteIndex"),
+    (lambda client: client.set_track_number(10, [1], 3), "index"),
+    (lambda client: client.set_track_title(10, [1], "T"), "title"),
+    (lambda client: client.set_sort_title(10, 9, 1, "T"), "titleSort"),
+])
+def test_with_locks_off_each_call_sends_the_unlock_in_place_of_the_lock(fake_server, call, name):
+    query = off_query(fake_server, call)
+    assert query[f"{name}.locked"] == ["0"]
+    assert not [key for key, value in query.items() if key.endswith(".locked") and value == ["1"]]
+
+
+def test_with_locks_off_the_rename_unlocks_the_title(fake_server):
+    fake_server.canned[("PUT", "/library/metadata/12")] = (200, None)
+    PlexClient(fake_server.url, FAKE_TOKEN, lock_fields=False).set_item_title(12, "Best Of")
+    assert query_of(fake_server, "PUT", "/library/metadata/12") == {"title.value": ["Best Of"], "title.locked": ["0"]}

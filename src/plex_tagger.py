@@ -147,6 +147,14 @@ def parse_arguments() -> argparse.Namespace:
     )
 
     parser.add_argument(
+        "--locks",
+        type=str,
+        choices=["on", "off"],
+        default="on",
+        help="on: lock every field that the utility sets or clears. off: lock no field, and unlock every "
+        "field that is locked, whoever locked it (default: on)",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Copy the newest databases, read them, and write the report; start no server and change "
@@ -276,7 +284,7 @@ def main() -> None:
         scratch = None
         if not args.dry_run:
             # Read the settings first, so that a missing folder stops the run before any copy.
-            scratch = ScratchServer(args.test_server_dir)
+            scratch = ScratchServer(args.test_server_dir, lock_fields=args.locks == "on")
             # The token is known only now. The log never holds it.
             add_token_filter(scratch.token)
         # Every bar is one numbered step of N. N is known before the run starts.

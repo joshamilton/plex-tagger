@@ -493,3 +493,17 @@ def test_the_token_is_not_in_the_log_of_a_plain_run(run_main, base_arguments, so
     assert run_main(base_arguments + scratch_setup.arguments + ["--log-level", "DEBUG"]) == 0
     assert FAKE_TOKEN not in source_tree["log"].read_text()
     assert FAKE_TOKEN not in capsys.readouterr().err
+
+
+def test_locks_are_on_by_default_and_accept_on_and_off(monkeypatch):
+    monkeypatch.setattr(sys, "argv", ["plex_tagger.py", "--dry-run"] + LIBRARY_OPTIONS)
+    assert plex_tagger.parse_arguments().locks == "on"
+    monkeypatch.setattr(sys, "argv", ["plex_tagger.py", "--dry-run", "--locks", "off"] + LIBRARY_OPTIONS)
+    assert plex_tagger.parse_arguments().locks == "off"
+
+
+def test_a_wrong_value_of_locks_is_a_usage_error(monkeypatch):
+    monkeypatch.setattr(sys, "argv", ["plex_tagger.py", "--dry-run", "--locks", "some"] + LIBRARY_OPTIONS)
+    with pytest.raises(SystemExit) as stop:
+        plex_tagger.parse_arguments()
+    assert stop.value.code == 2

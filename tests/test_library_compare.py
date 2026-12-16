@@ -878,3 +878,73 @@ def test_the_counts_of_a_fill_plan_are_by_item_and_row_of_the_report():
 
 def test_a_plan_with_no_call_has_no_count():
     assert lc.fill_counts(lc.FillPlan()) == {}
+
+
+################################################################################
+### Locks off
+################################################################################
+
+def plan_off(snapshot, expected=None):
+    expected = expected or expected_of()
+    return lc.plan_fill(snapshot, expected, lc.match_tracks(snapshot, expected), lock_fields=False)
+
+
+def test_with_locks_off_a_right_value_that_is_not_locked_needs_no_call():
+    snapshot = right_snapshot()
+    for item in snapshot.items.values():
+        item.locked = set()
+    plan = plan_off(snapshot)
+    assert plan.call_count() == 0 and not plan.locks and not plan.unlocks
+
+
+def test_with_locks_on_the_same_state_needs_locks():
+    snapshot = right_snapshot()
+    for item in snapshot.items.values():
+        item.locked = set()
+    assert plan_for(snapshot).locks
+
+
+def test_with_locks_off_a_right_value_that_is_locked_needs_one_unlock_for_its_fields():
+    snapshot = right_snapshot()
+    album = next(item for item in snapshot.items.values() if item.item_type == ALBUM_TYPE)
+    for item in snapshot.items.values():
+        item.locked = set()
+    album.locked = {"originallyAvailableAt", "year", "parentIndex"}
+    plan = plan_off(snapshot)
+    assert dict(plan.unlocks) == {(ALBUM_TYPE, ("originallyAvailableAt", "parentIndex", "year")): [album.row_id]}
+    assert not plan.dates and not plan.locks
+    client = RecordingClient()
+    assert lc.apply_fill(client, 10, plan) == 1
+    assert client.calls == [("lock", ALBUM_TYPE, (album.row_id,), ("originallyAvailableAt.locked", "parentIndex.locked", "year.locked"))]
+
+
+def test_with_locks_off_a_wrong_value_gets_its_value_call_and_the_unlock_comes_last():
+    snapshot = right_snapshot()
+    track = track_row(snapshot, f"{F1980}/01 - a.flac")
+    track.date, track.year = "1999-01-01", 1999
+    plan = plan_off(snapshot)
+    assert plan.dates == {(TRACK_TYPE, "1980-01-01"): [track.row_id]}
+    client = RecordingClient()
+    lc.apply_fill(client, 10, plan)
+    assert client.calls[0][0] == "date" and client.calls[-1][0] == "lock"
+
+
+def test_with_locks_off_a_second_plan_on_a_state_that_holds_no_lock_is_empty():
+    snapshot = scanned_snapshot()
+    plan = plan_off(snapshot)
+    client = RecordingClient()
+    lc.apply_fill(client, 10, plan)
+    # The server applies the calls: the values are right and nothing is locked.
+    right = right_snapshot()
+    for item in right.items.values():
+        item.locked = set()
+    assert plan_off(right).call_count() == 0
+
+
+def test_fill_counts_name_the_unlock_row():
+    snapshot = right_snapshot()
+    for item in snapshot.items.values():
+        item.locked = set()
+    snapshot.items[1].locked = {"title"}
+    counts = lc.fill_counts(plan_off(snapshot))
+    assert counts["unlock"] == 1 and "lock" not in counts

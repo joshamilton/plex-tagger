@@ -133,17 +133,34 @@ class PlexClient:
 
     The token goes only in the request header, and the client never logs a
     header. The calls that a rule needs are added in the session of that rule.
+
+    A call that sets or clears a field locks it ("and lock it" in the calls below). With lock_fields
+    False the same call unlocks the field instead (lock_entry).
     """
 
-    def __init__(self, url: str, token: str) -> None:
-        """Keep the address of the server and the token.
+    def __init__(self, url: str, token: str, lock_fields: bool = True) -> None:
+        """Keep the address of the server, the token, and the choice about locks.
 
         Args:
             url: The address of the server, for example http://<nas-address>:<test-port>
             token: The Plex token
+            lock_fields: True to lock every field that a call sets or clears. False to send the unlock
+                (locked=0) in its place, so that no call leaves a field locked.
         """
         self.url = url.rstrip("/")
         self.token = token
+        self.lock_fields = lock_fields
+
+    def lock_entry(self, name: str) -> dict:
+        """The query argument that locks a field, or unlocks it when locks are off.
+
+        Args:
+            name: The name of the field, as the lock list of Plex names it
+
+        Returns:
+            For example {"title.locked": 1}, or {"title.locked": 0} when locks are off
+        """
+        return {f"{name}.locked": 1 if self.lock_fields else 0}
 
     def request(
         self,
@@ -509,7 +526,7 @@ class PlexClient:
         """
         self.edit_items(
             section_id, item_type, row_ids,
-            {"originallyAvailableAt.value": date_text, "originallyAvailableAt.locked": 1},
+            {"originallyAvailableAt.value": date_text, **self.lock_entry("originallyAvailableAt")},
         )
 
     def set_genres(self, section_id: int, item_type: int, row_ids: list[int], genres: list[str]) -> None:
@@ -522,7 +539,7 @@ class PlexClient:
             genres: The genre names, in order
         """
         fields: dict = {f"genre[{number}].tag.tag": genre for number, genre in enumerate(genres)}
-        fields["genre.locked"] = 1
+        fields.update(self.lock_entry("genre"))
         self.edit_items(section_id, item_type, row_ids, fields)
 
     def remove_tag(self, section_id: int, item_type: int, row_ids: list[int], field: str, name: str) -> None:
@@ -535,7 +552,7 @@ class PlexClient:
             field: The tag field: genre, collection, country, label, mood, style, format, subformat, or similar
             name: The name of the tag, as Plex shows it
         """
-        self.edit_items(section_id, item_type, row_ids, {f"{field}[].tag.tag-": name, f"{field}.locked": 1})
+        self.edit_items(section_id, item_type, row_ids, {f"{field}[].tag.tag-": name, **self.lock_entry(field)})
 
     def remove_genre(self, section_id: int, item_type: int, row_ids: list[int], genre: str) -> None:
         """Remove one genre from items.
@@ -560,7 +577,7 @@ class PlexClient:
             row_ids: The row ids
             field: The name of the field
         """
-        self.edit_items(section_id, item_type, row_ids, {f"{field}.value": "", f"{field}.locked": 1})
+        self.edit_items(section_id, item_type, row_ids, {f"{field}.value": "", **self.lock_entry(field)})
 
     def set_track_artist(self, section_id: int, row_ids: list[int], artist: str) -> None:
         """Set the track artist (the field originalTitle) of tracks and lock it.
@@ -571,7 +588,7 @@ class PlexClient:
             artist: The text for all the tracks, or an empty text to clear it
         """
         self.edit_items(
-            section_id, TRACK_TYPE, row_ids, {"originalTitle.value": artist, "originalTitle.locked": 1}
+            section_id, TRACK_TYPE, row_ids, {"originalTitle.value": artist, **self.lock_entry("originalTitle")}
         )
 
     def set_disc(self, section_id: int, row_ids: list[int], disc: Optional[int]) -> None:
@@ -584,7 +601,7 @@ class PlexClient:
         """
         self.edit_items(
             section_id, TRACK_TYPE, row_ids,
-            {"absoluteIndex.value": "" if disc is None else disc, "absoluteIndex.locked": 1},
+            {"absoluteIndex.value": "" if disc is None else disc, **self.lock_entry("absoluteIndex")},
         )
 
     def set_track_number(self, section_id: int, row_ids: list[int], number: int) -> None:
@@ -595,7 +612,7 @@ class PlexClient:
             row_ids: The row ids
             number: The track number
         """
-        self.edit_items(section_id, TRACK_TYPE, row_ids, {"index.value": number, "index.locked": 1})
+        self.edit_items(section_id, TRACK_TYPE, row_ids, {"index.value": number, **self.lock_entry("index")})
 
     def set_track_title(self, section_id: int, row_ids: list[int], title: str) -> None:
         """Set the title of tracks and lock it.
@@ -605,7 +622,7 @@ class PlexClient:
             row_ids: The row ids
             title: The title for all the tracks
         """
-        self.edit_items(section_id, TRACK_TYPE, row_ids, {"title.value": title, "title.locked": 1})
+        self.edit_items(section_id, TRACK_TYPE, row_ids, {"title.value": title, **self.lock_entry("title")})
 
     def set_item_title(self, row_id: int, title: str) -> None:
         """Rename one album or one artist and lock the title. The call merges nothing (tested).
@@ -617,7 +634,7 @@ class PlexClient:
         Raises:
             PlexServerError: If the server does not answer or answers with an error
         """
-        self.request("PUT", f"/library/metadata/{row_id}", {"title.value": title, "title.locked": 1})
+        self.request("PUT", f"/library/metadata/{row_id}", {"title.value": title, **self.lock_entry("title")})
 
     def set_sort_title(self, section_id: int, item_type: int, row_id: int, text: str) -> None:
         """Set the sort title of one item and lock it.
@@ -628,4 +645,4 @@ class PlexClient:
             row_id: The row id
             text: The sort title
         """
-        self.edit_items(section_id, item_type, [row_id], {"titleSort.value": text, "titleSort.locked": 1})
+        self.edit_items(section_id, item_type, [row_id], {"titleSort.value": text, **self.lock_entry("titleSort")})

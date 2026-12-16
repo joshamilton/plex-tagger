@@ -96,19 +96,20 @@ ROW_ORDER = (
      "track_artist", "track_date", "track_genres", "album_date", "album_genres", "artist_genres",
      "sort_title_track", "sort_title_album", "sort_title_artist"]
     + sorted(lc.CLEAR_ROWS)
-    + ["lock", "delete_blobs", "delete_media", "delete_play_queue_items", "delete_play_queues", "delete_settings",
+    + ["lock", "unlock", "delete_blobs", "delete_media", "delete_play_queue_items", "delete_play_queues", "delete_settings",
        "delete_taggings", "delete_views", "dot_folder", "missing_track", "skipped_track"]
 )
 # The rows of the rename step: artist rows and album rows that are renamed, and artist rows that are merged.
 RENAME_ROWS = ["artist_title", "album_title", "merge_artist"]
-# The rows that a fill step counts (the track title, number, disc, date, genre, artist, sort title, lock, and clear rows).
+# The rows that a fill step counts (the track title, number, disc, date, genre, artist, sort title, lock, unlock, and clear rows).
+# A run writes "lock" with --locks on and "unlock" with --locks off (see unused_lock_row).
 FILL_ROWS = (
     [lc.TRACK_TITLE_ROW, lc.TRACK_NUMBER_ROW, lc.DISC_ROW]
     + ["track_date", "album_date", "artist_genres", "album_genres", "track_genres", "track_artist"]
-    + list(lc.SORT_TITLE_ROWS.values()) + ["lock"] + lc.CLEAR_ROWS
+    + list(lc.SORT_TITLE_ROWS.values()) + ["lock", "unlock"] + lc.CLEAR_ROWS
 )
 # The rows that a dry run cannot count, because the scan decides them (the count of the row is empty).
-SCAN_DECIDES_ROWS = [*RENAME_ROWS, "merge_album", lc.TRACK_TITLE_ROW, lc.TRACK_NUMBER_ROW, lc.DISC_ROW, "lock"]
+SCAN_DECIDES_ROWS = [*RENAME_ROWS, "merge_album", lc.TRACK_TITLE_ROW, lc.TRACK_NUMBER_ROW, lc.DISC_ROW, "lock", "unlock"]
 
 # The number of steps of a run. Every bar and every one-line note is one step (plex_tagger_helper.next_step numbers
 # them in the order of the run), and a note counts as a step, so the numbers never skip.
@@ -440,7 +441,7 @@ def find_changes(context: RunContext) -> list[Change]:
             snapshot = None
             if target.section:
                 snapshot = lc.read_snapshot_from_database(context.library_database, target.section, target.library)
-            changes.extend(estimate_rows(target, snapshot))
+            changes.extend(estimate_rows(target, snapshot, locks_are_on(context)))
             changes.extend(catalog_rows(target))
             bar.update(1)
         sections = music_sections(context, targets)
@@ -455,7 +456,17 @@ def find_changes(context: RunContext) -> list[Change]:
     return changes
 
 
-def estimate_rows(target: Target, snapshot: Optional[lc.Snapshot]) -> list[Change]:
+def locks_are_on(context: RunContext) -> bool:
+    """Say whether the run locks the fields that it sets (--locks on, the default)."""
+    return getattr(context.args, "locks", "on") == "on"
+
+
+def unused_lock_row(lock_fields: bool) -> str:
+    """The name of the row of the report that a run does not write: unlock with locks on, lock with locks off."""
+    return "unlock" if lock_fields else "lock"
+
+
+def estimate_rows(target: Target, snapshot: Optional[lc.Snapshot], lock_fields: bool = True) -> list[Change]:
     """Make the rows of the library for the dry run. The counts are the most that a scan leaves to do.
 
     The scan sets some values itself (the track artist in part). The sort titles and the values to clear are
@@ -465,6 +476,7 @@ def estimate_rows(target: Target, snapshot: Optional[lc.Snapshot]) -> list[Chang
     Args:
         target: The library
         snapshot: The copy of the database for this library, or None
+        lock_fields: The choice of --locks (True for on). It decides whether the row is lock or unlock
 
     Returns:
         The rows
@@ -493,11 +505,11 @@ def estimate_rows(target: Target, snapshot: Optional[lc.Snapshot]) -> list[Chang
         make_change("separate_album", len(lc.predict_rows(expected)), "sql"),
     ]
     logger.info(
-        f"A dry run does not predict {', '.join(SCAN_DECIDES_ROWS)} (the scan decides them), and separate_album "
+        f"A dry run does not predict {', '.join(name for name in SCAN_DECIDES_ROWS if name != unused_lock_row(lock_fields))} (the scan decides them), and separate_album "
         "is the most that a scan can mix, predicted from the catalog"
     )
     for name in FILL_ROWS:
-        if name in lc.CLEAR_ROWS and not counts[name]:
+        if name == unused_lock_row(lock_fields) or (name in lc.CLEAR_ROWS and not counts[name]):
             continue
         if name in SCAN_DECIDES_ROWS:
             rows.append(make_change(name, None, "api"))
@@ -1007,7 +1019,7 @@ def run_sql_step(context: RunContext, targets: list[Target], sections: list[int]
 ### The fill step and the check step
 ################################################################################
 
-def record_fill(changes: list[Change], target: Target, plan: lc.FillPlan) -> None:
+def record_fill(changes: list[Change], target: Target, plan: lc.FillPlan, lock_fields: bool = True) -> None:
     """Put the real numbers of the fill step into the rows of the report.
 
     A row of the fill is written when the count is above 0 or when the dry run wrote it. The clear rows are
@@ -1017,9 +1029,12 @@ def record_fill(changes: list[Change], target: Target, plan: lc.FillPlan) -> Non
         changes: The rows of the report
         target: The library
         plan: The calls that were sent
+        lock_fields: The choice of --locks (True for on)
     """
     counts = lc.fill_counts(plan)
     for name in FILL_ROWS:
+        if name == unused_lock_row(lock_fields):
+            continue
         known = any(change.item_type == name for change in changes)
         if counts.get(name) or known:
             set_row(changes, name, counts.get(name, 0), "api", "applied")
@@ -1038,14 +1053,15 @@ def fill_library(context: RunContext, target: Target, changes: list[Change]) -> 
     """
     snapshot = read_library(context.client, target)
     matched = lc.match_tracks(snapshot, target.expected)
-    plan = lc.plan_fill(snapshot, target.expected, matched)
+    lock_fields = locks_are_on(context)
+    plan = lc.plan_fill(snapshot, target.expected, matched, lock_fields)
     logger.info(f"{target.name}: {plan.call_count()} call(s) are needed to fill what differs from the catalog")
     with step_or_note(f"Sending the fill calls to {target.name}", plan.call_count(), "call", "no call is needed") as bar:
         sent = lc.apply_fill(
             context.client, target.section, plan, progress=bar.update if bar is not None else None
         )
     logger.info(f"{target.name}: {sent} call(s) were sent")
-    record_fill(changes, target, plan)
+    record_fill(changes, target, plan, lock_fields)
 
 
 def check_library(context: RunContext, target: Target) -> tuple[list[Change], lc.Snapshot]:
@@ -1066,7 +1082,7 @@ def check_library(context: RunContext, target: Target) -> tuple[list[Change], lc
     findings = lc.Findings()
     with step_bar(f"Checking the standards of {target.name}", CHECK_PARTS, "check") as bar:
         matched = lc.compare_library(snapshot, target.expected, findings, progress=bar.update)
-        plan = lc.plan_fill(snapshot, target.expected, matched)
+        plan = lc.plan_fill(snapshot, target.expected, matched, locks_are_on(context))
         if plan.call_count():
             findings.add("second_plan", "library", target.name, f"{plan.call_count()} call(s) still needed", "none")
         bar.update(1)

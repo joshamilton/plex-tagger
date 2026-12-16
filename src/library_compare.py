@@ -755,6 +755,7 @@ class FillPlan:
         track_artists: The tracks to set, by track artist: the row ids
         sort_titles: The rows that need a sort title, as (item type, row id, text)
         locks: The rows that need only locks on the fields that a scan reads, by item type: the row ids
+        unlocks: With locks off, the rows that hold locked fields, by (item type, sorted names of the locked fields): the row ids
         clear_values: The items whose text, number, or picture field must be made empty, by (item type, field): the row ids
         clear_tags: The items that hold a tag that must go, by (item type, field, name of the tag): the row ids
     """
@@ -768,6 +769,7 @@ class FillPlan:
     track_artists: dict[str, list[int]] = field(default_factory=lambda: collections.defaultdict(list))
     sort_titles: list[tuple[int, int, str]] = field(default_factory=list)
     locks: dict[int, list[int]] = field(default_factory=lambda: collections.defaultdict(list))
+    unlocks: dict[tuple[int, tuple[str, ...]], list[int]] = field(default_factory=lambda: collections.defaultdict(list))
     clear_values: dict[tuple[int, str], list[int]] = field(default_factory=lambda: collections.defaultdict(list))
     clear_tags: dict[tuple[int, str, str], list[int]] = field(default_factory=lambda: collections.defaultdict(list))
 
@@ -783,6 +785,7 @@ class FillPlan:
         total += sum(batches(ids) for ids in self.track_titles.values())
         total += sum(batches(ids) for ids in self.track_artists.values())
         total += len(self.sort_titles) + sum(batches(ids) for ids in self.locks.values())
+        total += sum(batches(ids) for ids in self.unlocks.values())
         total += sum(batches(ids) for ids in self.clear_values.values())
         total += sum(batches(ids) for ids in self.clear_tags.values())
         return total
@@ -793,21 +796,28 @@ def is_locked(item: PlexItem, names: list[str]) -> bool:
     return item.locked is not None and all(name in item.locked for name in names)
 
 
-def plan_fill(snapshot: Snapshot, expected: Expected, matched: Matched) -> FillPlan:
+def plan_fill(snapshot: Snapshot, expected: Expected, matched: Matched, lock_fields: bool = True) -> FillPlan:
     """Compare the state with the catalog and list only the calls that change something.
 
-    A value that is right and locked needs no call. A value that is right and not
-    locked needs a lock. A second run on a server that is filled gives an empty plan.
+    With locks on, a value that is right and locked needs no call, and a value that is right and not
+    locked needs a lock. With locks off, a value that is right needs no call, whatever its lock, and every
+    item that holds a locked field gets one unlock call for its fields. A second run on a server that is
+    filled gives an empty plan.
 
     Args:
         snapshot: The Plex state with the lock lists
         expected: The expected values
         matched: The links between Plex rows and the catalog
+        lock_fields: True to lock the fields that the utility sets, False to unlock every locked field
 
     Returns:
         The calls to send
     """
     plan = FillPlan()
+
+    def needs_lock(item: PlexItem, names: list[str]) -> bool:
+        return lock_fields and not is_locked(item, names)
+
     # The title that each matched track holds after the calls: a sort title is compared with it, not with the old title.
     wanted_titles: dict[int, str] = {}
     for track, catalog in matched.tracks:
@@ -820,33 +830,35 @@ def plan_fill(snapshot: Snapshot, expected: Expected, matched: Matched) -> FillP
         if track.title != catalog.title:
             plan.track_titles[catalog.title].append(track.row_id)
         want_date = year_date(catalog.year)
-        if want_date and (track.date != want_date or track.year != catalog.year or not is_locked(track, ["originallyAvailableAt"])):
+        if want_date and (track.date != want_date or track.year != catalog.year or needs_lock(track, ["originallyAvailableAt"])):
             plan.dates[(TRACK_TYPE, want_date)].append(track.row_id)
-        if track.track_artist != catalog.artist or not is_locked(track, ["originalTitle"]):
+        if track.track_artist != catalog.artist or needs_lock(track, ["originalTitle"]):
             plan.track_artists[catalog.artist].append(track.row_id)
-        plan_genres(plan, track, track_genres(catalog))
+        plan_genres(plan, track, track_genres(catalog), lock_fields)
     for album in snapshot.of_type(ALBUM_TYPE):
         want = matched.album_expected.get(album.row_id)
         if want is None or album.row_id in matched.skipped_ids:
             continue
-        if want.date and (album.date != want.date or album.year != int(want.date[:4]) or not is_locked(album, ["originallyAvailableAt", "year"])):
+        if want.date and (album.date != want.date or album.year != int(want.date[:4]) or needs_lock(album, ["originallyAvailableAt", "year"])):
             plan.dates[(ALBUM_TYPE, want.date)].append(album.row_id)
-        plan_genres(plan, album, want.genres)
+        plan_genres(plan, album, want.genres, lock_fields)
     for artist in snapshot.of_type(ARTIST_TYPE):
         want_genres = expected.artists.get(artist.title)
         if want_genres is not None and artist.row_id not in matched.skipped_ids:
-            plan_genres(plan, artist, want_genres)
+            plan_genres(plan, artist, want_genres, lock_fields)
     for item in snapshot.items.values():
         if item.row_id in matched.skipped_ids:
             continue
-        needs_lock = not is_locked(item, READ_FIELDS[item.item_type] + EMPTY_FIELDS)
+        item_needs_lock = needs_lock(item, READ_FIELDS[item.item_type] + EMPTY_FIELDS)
         title = wanted_titles.get(item.row_id, item.title)
         if item.title_sort != title:
             plan.sort_titles.append((item.item_type, item.row_id, title))
-        elif not is_locked(item, ["titleSort"]):
-            needs_lock = True
-        if needs_lock:
+        elif needs_lock(item, ["titleSort"]):
+            item_needs_lock = True
+        if item_needs_lock:
             plan.locks[item.item_type].append(item.row_id)
+        if not lock_fields and item.locked:
+            plan.unlocks[(item.item_type, tuple(sorted(item.locked)))].append(item.row_id)
         plan_clears(plan, item)
     return plan
 
@@ -888,7 +900,7 @@ def fill_counts(plan: FillPlan) -> dict[str, int]:
 
     Returns:
         The count of each row: track_disc, track_number, track_title, track_date, album_date, the genre rows,
-        track_artist, the sort title rows, lock, and clear_<name>
+        track_artist, the sort title rows, lock, unlock, and clear_<name>
     """
     sets: dict[str, set[tuple[int, int]]] = collections.defaultdict(set)
     for row_name, groups in ((DISC_ROW, plan.discs), (TRACK_NUMBER_ROW, plan.track_numbers), (TRACK_TITLE_ROW, plan.track_titles)):
@@ -906,6 +918,8 @@ def fill_counts(plan: FillPlan) -> dict[str, int]:
         sets[SORT_TITLE_ROWS[item_type]].add((item_type, row_id))
     for item_type, ids in plan.locks.items():
         sets["lock"].update((item_type, row_id) for row_id in ids)
+    for (item_type, _), ids in plan.unlocks.items():
+        sets["unlock"].update((item_type, row_id) for row_id in ids)
     for (item_type, name), ids in plan.clear_values.items():
         sets[f"clear_{CLEAR_NAMES[name]}"].update((item_type, row_id) for row_id in ids)
     for (item_type, name, _), ids in plan.clear_tags.items():
@@ -913,15 +927,16 @@ def fill_counts(plan: FillPlan) -> dict[str, int]:
     return {name: len(items) for name, items in sets.items() if items}
 
 
-def plan_genres(plan: FillPlan, item: PlexItem, want: list[str]) -> None:
-    """Add the calls that make the genres of an item equal to the wanted list, and lock them.
+def plan_genres(plan: FillPlan, item: PlexItem, want: list[str], lock_fields: bool = True) -> None:
+    """Add the calls that make the genres of an item equal to the wanted list, and lock them (with locks on).
 
     Args:
         plan: The plan to extend
         item: An artist, an album, or a track
         want: The wanted genres, in order
+        lock_fields: False when the genres need no lock
     """
-    if item.genres == want and is_locked(item, ["genre"]):
+    if item.genres == want and (not lock_fields or is_locked(item, ["genre"])):
         return
     for genre in item.genres:
         if genre not in want:
@@ -1009,6 +1024,13 @@ def apply_fill(
     for (item_type, name, tag), ids in sorted(plan.clear_tags.items()):
         for batch in batches(ids):
             client.remove_tag(section, item_type, batch, name, tag)
+            sent += 1
+            tick()
+    # The unlocks go last, so that no later call locks a field again.
+    for (item_type, names), ids in sorted(plan.unlocks.items()):
+        fields = {f"{name}.locked": 0 for name in names}
+        for batch in batches(ids):
+            client.edit_items(section, item_type, batch, fields)
             sent += 1
             tick()
     return sent

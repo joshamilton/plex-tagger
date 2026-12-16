@@ -1221,3 +1221,45 @@ def test_the_progress_bar_follows_the_number_of_tracks_during_a_scan(ticker, mon
     rl.wait_for_scan(client, 10, "test", bar=Bar())
     assert seen == [10, 40, 50, 50, 50]
     rl.show_progress(None, 5)
+
+
+################################################################################
+### Locks off
+################################################################################
+
+def test_the_dry_run_writes_the_row_unlock_with_locks_off_and_the_row_lock_with_locks_on(tmp_path):
+    (tmp_path / "on").mkdir()
+    (tmp_path / "off").mkdir()
+    names_on = {change.item_type for change in rl.find_changes(make_context(tmp_path / "on", locks="on"))}
+    names_off = {change.item_type for change in rl.find_changes(make_context(tmp_path / "off", locks="off"))}
+    assert "lock" in names_on and "unlock" not in names_on
+    assert "unlock" in names_off and "lock" not in names_off
+
+
+def test_the_fill_with_locks_off_unlocks_what_is_locked_and_reports_it(tmp_path, monkeypatch):
+    from test_library_compare import RecordingClient
+    snapshot = right_snapshot()
+    for item in snapshot.items.values():
+        item.locked = set()
+    snapshot.items[10].locked = {"year", "originallyAvailableAt"}
+    monkeypatch.setattr(lc, "read_snapshot_from_server", lambda client, section, library, progress=None: snapshot)
+    client = RecordingClient()
+    context = make_context(tmp_path, locks="off")
+    context.client = client
+    changes = rl.find_changes(context)
+    rl.fill_library(context, make_target(), changes)
+    assert [call[0] for call in client.calls] == ["lock"]
+    assert (row_of(changes, "unlock").status, row_of(changes, "unlock").count) == ("applied", 1)
+    assert not [change for change in changes if change.item_type == "lock"]
+
+
+def test_the_final_check_with_locks_off_fails_when_a_lock_remains(tmp_path, monkeypatch):
+    snapshot = right_snapshot()
+    for item in snapshot.items.values():
+        item.locked = set()
+    snapshot.items[10].locked = {"year"}
+    monkeypatch.setattr(lc, "read_snapshot_from_server", lambda client, section, library, progress=None: snapshot)
+    context = make_context(tmp_path, locks="off")
+    context.client = FakeClient()
+    rows, _ = rl.check_library(context, make_target())
+    assert {row.item_type: row.status for row in rows}["check_second_plan"] == "failed"

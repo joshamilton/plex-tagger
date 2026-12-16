@@ -213,6 +213,7 @@ class ScratchServer:
         docker_runner: Optional[Callable[[list[str]], str]] = None,
         sleep: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.monotonic,
+        lock_fields: bool = True,
     ) -> None:
         """Find the files of the test server and read its settings.
 
@@ -223,6 +224,7 @@ class ScratchServer:
             docker_runner: The function that runs a Docker command (default: run_docker; tests replace it)
             sleep: The function that waits (tests replace it)
             clock: The function that gives the time in seconds (tests replace it)
+            lock_fields: The choice about locks that each client of this server gets (see PlexClient)
 
         Raises:
             FileNotFoundError: If the folder, the preferences file, or the databases folder is missing
@@ -232,6 +234,7 @@ class ScratchServer:
         self.run_docker = docker_runner if docker_runner is not None else run_docker
         self.sleep = sleep
         self.clock = clock
+        self.lock_fields = lock_fields
         self.settle_seconds = SETTLE_SECONDS
         self.start_seconds = START_SECONDS
         self.poll_seconds = POLL_SECONDS
@@ -395,7 +398,7 @@ class ScratchServer:
                 add_token_filter(settings.token)
             self.settings = settings
             self.token = settings.token
-            client = PlexClient(url, self.token)
+            client = PlexClient(url, self.token, lock_fields=self.lock_fields)
 
             def is_ready() -> bool:
                 try:
