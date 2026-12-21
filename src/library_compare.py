@@ -6,12 +6,11 @@
 ### URL: <https://www.linkedin.com/in/joshamilton/>
 ### URL: <https://github.com/joshamilton/plex-tagger>
 ### All rights reserved.
-### The comparison of a Plex music library with its catalog, for the rule
-### rebuild-library. It holds three things. The values that Plex must hold, built
-### from the catalog (the standards of music-tagger). The state that Plex holds,
-### read from a copy of the database (the dry run) or from the API of the
-### test server (the run). And the differences, which are either reported as
-### findings or turned into the calls of the fill step.
+### The comparison of a Plex music library with its catalog. It holds three
+### things. The values that Plex must hold, built from the catalog (the standards
+### of music-tagger). The state that Plex holds, read from a database file or
+### from the API of the test server. And the differences, which are reported as
+### findings (the checks of a run).
 ################################################################################
 
 ################################################################################
@@ -28,7 +27,7 @@ from dataclasses import dataclass, field
 from typing import Callable, Optional
 
 # Local imports
-from plex_api import ALBUM_TYPE, ARTIST_TYPE, BATCH_SIZE, TRACK_TYPE, PlexClient
+from plex_api import ALBUM_TYPE, ARTIST_TYPE, TRACK_TYPE, PlexClient
 from plex_data import DISC_FOLDER, CatalogTrack, relative_path
 
 ################################################################################
@@ -36,13 +35,6 @@ from plex_data import DISC_FOLDER, CatalogTrack, relative_path
 ################################################################################
 
 TYPE_NAMES = {ARTIST_TYPE: "artist", ALBUM_TYPE: "album", TRACK_TYPE: "track"}
-
-# The fields that a scan reads and the module locks, by item type (names of the lock list of Plex).
-READ_FIELDS = {
-    ARTIST_TYPE: ["title"],
-    ALBUM_TYPE: ["title"],
-    TRACK_TYPE: ["title", "index", "absoluteIndex"],
-}
 
 # The fields that must be empty on artists, albums, and tracks, by the names of the API (tested,
 # docs/plex-access.md, section 3). A value is cleared with an empty value and a lock. A text or number field is
@@ -70,13 +62,6 @@ GENRE_TAG_TYPE = 1
 # Every field that must be empty is locked, also when it is empty (tested, docs/plex-access.md, section 3). The
 # names are the names of the lock list of Plex.
 EMPTY_FIELDS = [*SCALAR_FIELDS, *TAG_FIELDS, *PICTURE_FIELDS]
-# The names of the rows of the report: the name of the field in snake case, and one name for all pictures.
-CLEAR_NAMES = {
-    **{name: re.sub(r"(?<!^)(?=[A-Z])", "_", name).lower() for name in SCALAR_FIELDS},
-    **{name: "picture" for name in PICTURE_FIELDS},
-    **{name: name for name in TAG_FIELDS},
-}
-
 # What the utility needs from the catalog: the album folder (a folder named [YYYY] Album) and the file
 # name NN - Title in the path, a four-digit DATE, and an ARTIST tag. A track that lacks one is skipped.
 ALBUM_FOLDER_NAME = re.compile(r"^\[\d{4}\] .+")
@@ -289,6 +274,12 @@ class PlexItem:
         path: The path of the file below the library folder (a track only)
         extras: The fields that must be empty and are not, as {name of the field: the values, or the names of the tags}
         locked: The names of the locked fields, or None when the source shows none
+        guid: The guid (read from the database only)
+        hash: The hash (read from the database only)
+        user_fields: The text of the locks, for example "lockedFields=1|2" (read from the database only)
+        tags_genre: The text copy of the genres, separated by | (read from the database only)
+        added_at: The time of addition, in seconds since 1970 (read from the database only)
+        date_seconds: The date as Plex stores it, in seconds since 1970, or None (read from the database only)
     """
 
     row_id: int
@@ -305,6 +296,12 @@ class PlexItem:
     path: str = ""
     extras: dict[str, list[str]] = field(default_factory=dict)
     locked: Optional[set[str]] = None
+    guid: str = ""
+    hash: str = ""
+    user_fields: str = ""
+    tags_genre: str = ""
+    added_at: Optional[int] = None
+    date_seconds: Optional[int] = None
 
 
 @dataclass
@@ -364,16 +361,19 @@ def read_snapshot_from_database(connection: sqlite3.Connection, section: int, li
     columns = [*SCALAR_FIELDS.values(), *PICTURE_FIELDS.values(), *TAG_TEXT_COLUMNS.values()]
     query = (
         "SELECT id, metadata_type, parent_id, title, title_sort, \"index\", absolute_index, year, "
-        "originally_available_at, original_title, " + ", ".join(columns) + " "
-        "FROM metadata_items WHERE library_section_id = ? AND metadata_type IN (8, 9, 10)"
+        "originally_available_at, original_title, guid, hash, user_fields, tags_genre, added_at, "
+        + ", ".join(columns) + " "
+        "FROM metadata_items WHERE library_section_id = ? AND metadata_type IN (8, 9, 10) AND deleted_at IS NULL"
     )
     for row in connection.execute(query, (section,)):
         row_id, item_type, parent_id, title, title_sort, index, disc, year, date, original = row[:10]
+        guid, item_hash, user_fields, tags_genre, added_at = row[10:15]
         item = PlexItem(
-            row_id, item_type, parent_id or 0, title or "", title_sort or "", index, disc or None, year,
-            date_text(date), original or "", genres.get(row_id, []),
+            row_id, item_type, parent_id or 0, title or "", title_sort or "", index, disc, year,
+            date_text(date), original or "", genres.get(row_id, []), guid=guid or "", hash=item_hash or "",
+            user_fields=user_fields or "", tags_genre=tags_genre or "", added_at=added_at, date_seconds=date,
         )
-        values = dict(zip(columns, row[10:]))
+        values = dict(zip(columns, row[15:]))
         for name, column in {**SCALAR_FIELDS, **PICTURE_FIELDS}.items():
             if values[column] not in (None, "", 0):
                 item.extras[name] = [str(values[column])]
@@ -472,50 +472,7 @@ def read_snapshot_from_server(
     return snapshot
 
 ################################################################################
-### Predict the scan
-################################################################################
-
-def predict_rows(expected: Expected) -> list[tuple[str, str, list[str]]]:
-    """Predict the album rows that a scan can mix, by the position rule (tested, docs/plex-schema.md, section 4.2).
-
-    A scanned track joins the first row of the same artist and the same title in which its
-    position (disc number or -1, track number) is free. It starts a new row when every row
-    holds that position. Which row a folder reaches depends on the order of the scan, and the
-    order is not known. This function takes the order that mixes the most: the folder with the
-    fewest positions first (then the folder whose path sorts first). On six test libraries of
-    real files the rows that the scan mixed were always in this prediction, and it names
-    more groups than the scan mixed.
-
-    Args:
-        expected: The expected values of the library
-
-    Returns:
-        The rows with more than one folder, each as (artist row, album title, sorted album folders)
-    """
-    rows_of_group: dict[tuple[str, str], list[dict]] = collections.defaultdict(list)
-
-    def position_count(key: tuple[str, str]) -> int:
-        return len({(track.disc_position or -1, track.track_position) for track in expected.albums[key].tracks})
-
-    for key in sorted(expected.albums, key=lambda key: (position_count(key), key[1])):
-        album = expected.albums[key]
-        for track in album.tracks:
-            position = (track.disc_position or -1, track.track_position)
-            for row in rows_of_group[(album.artist_row, track.album)]:
-                if position not in row["positions"]:
-                    break
-            else:
-                row = {"positions": set(), "folders": set()}
-                rows_of_group[(album.artist_row, track.album)].append(row)
-            row["positions"].add(position)
-            row["folders"].add(album.folder)
-    return [
-        (group[0], group[1], sorted(row["folders"]))
-        for group, rows in sorted(rows_of_group.items()) for row in rows if len(row["folders"]) > 1
-    ]
-
-################################################################################
-### Compare Plex with the catalog
+### Compare
 ################################################################################
 
 @dataclass
@@ -678,358 +635,3 @@ def compare_library(
             )
     tick()
     return matched
-
-################################################################################
-### The rename step: what to send
-################################################################################
-
-@dataclass
-class RenamePlan:
-    """The renames of artist rows and album rows, found by comparing the state with the catalog.
-
-    Attributes:
-        artists: The artist rows to rename: row id -> the name from the catalog
-        albums: The album rows to rename: row id -> the title from the catalog
-        conflicts: The artist rows whose albums want different names (no call is sent for them)
-    """
-
-    artists: dict[int, str] = field(default_factory=dict)
-    albums: dict[int, str] = field(default_factory=dict)
-    conflicts: list[int] = field(default_factory=list)
-
-    def call_count(self) -> int:
-        """The number of rename calls: one for each row."""
-        return len(self.artists) + len(self.albums)
-
-
-def plan_renames(snapshot: Snapshot, matched: Matched) -> RenamePlan:
-    """Compare the titles of albums and the names of artists with the catalog and list the rows to rename.
-
-    An album row is renamed to the ALBUM tag of its tracks. An artist row is renamed to the name that its albums
-    call for (ALBUMARTIST, else ARTIST). A row that holds more than one folder, and a row that is skipped, are left
-    alone. An artist row whose albums call for two names is a conflict: no call is sent for it, and the check
-    artist_row reports it. A second plan on the renamed state is empty.
-
-    Args:
-        snapshot: The Plex state
-        matched: The links between Plex rows and the catalog
-
-    Returns:
-        The rows to rename
-    """
-    plan = RenamePlan()
-    wanted: dict[int, set[str]] = collections.defaultdict(set)  # artist row id -> the names that its albums call for
-    for album in snapshot.of_type(ALBUM_TYPE):
-        want = matched.album_expected.get(album.row_id)
-        if want is None or album.row_id in matched.skipped_ids:
-            continue
-        if album.title != want.title:
-            plan.albums[album.row_id] = want.title
-        wanted[album.parent_id].add(want.artist_row)
-    for artist_id, names in wanted.items():
-        artist = snapshot.items.get(artist_id)
-        if artist is None:
-            continue
-        if len(names) > 1:
-            plan.conflicts.append(artist_id)
-        elif artist.title not in names:
-            plan.artists[artist_id] = next(iter(names))
-    return plan
-
-################################################################################
-### The fill step: what to send
-################################################################################
-
-@dataclass
-class FillPlan:
-    """The calls of the fill step, found by comparing the state with the catalog.
-
-    Attributes:
-        dates: The tracks and albums to set, by (item type, date): the row ids
-        genres: The albums and artists to set, by (item type, tuple of genres): the row ids
-        genres_removed: The genres to remove, as (item type, genre, row ids)
-        discs: The tracks to set, by disc number (None clears the disc): the row ids
-        track_numbers: The tracks to set, by track number: the row ids
-        track_titles: The tracks to set, by title: the row ids
-        track_artists: The tracks to set, by track artist: the row ids
-        sort_titles: The rows that need a sort title, as (item type, row id, text)
-        locks: The rows that need only locks on the fields that a scan reads, by item type: the row ids
-        unlocks: With locks off, the rows that hold locked fields, by (item type, sorted names of the locked fields): the row ids
-        clear_values: The items whose text, number, or picture field must be made empty, by (item type, field): the row ids
-        clear_tags: The items that hold a tag that must go, by (item type, field, name of the tag): the row ids
-    """
-
-    dates: dict[tuple[int, str], list[int]] = field(default_factory=lambda: collections.defaultdict(list))
-    genres: dict[tuple[int, tuple[str, ...]], list[int]] = field(default_factory=lambda: collections.defaultdict(list))
-    genres_removed: list[tuple[int, str, list[int]]] = field(default_factory=list)
-    discs: dict[Optional[int], list[int]] = field(default_factory=lambda: collections.defaultdict(list))
-    track_numbers: dict[int, list[int]] = field(default_factory=lambda: collections.defaultdict(list))
-    track_titles: dict[str, list[int]] = field(default_factory=lambda: collections.defaultdict(list))
-    track_artists: dict[str, list[int]] = field(default_factory=lambda: collections.defaultdict(list))
-    sort_titles: list[tuple[int, int, str]] = field(default_factory=list)
-    locks: dict[int, list[int]] = field(default_factory=lambda: collections.defaultdict(list))
-    unlocks: dict[tuple[int, tuple[str, ...]], list[int]] = field(default_factory=lambda: collections.defaultdict(list))
-    clear_values: dict[tuple[int, str], list[int]] = field(default_factory=lambda: collections.defaultdict(list))
-    clear_tags: dict[tuple[int, str, str], list[int]] = field(default_factory=lambda: collections.defaultdict(list))
-
-    def call_count(self) -> int:
-        """The number of calls that the plan needs."""
-        def batches(ids: list[int]) -> int:
-            return -(-len(ids) // BATCH_SIZE)
-
-        total = sum(batches(ids) for ids in self.dates.values()) + sum(batches(ids) for ids in self.genres.values())
-        total += sum(batches(ids) for _, _, ids in self.genres_removed)
-        total += sum(batches(ids) for ids in self.discs.values())
-        total += sum(batches(ids) for ids in self.track_numbers.values())
-        total += sum(batches(ids) for ids in self.track_titles.values())
-        total += sum(batches(ids) for ids in self.track_artists.values())
-        total += len(self.sort_titles) + sum(batches(ids) for ids in self.locks.values())
-        total += sum(batches(ids) for ids in self.unlocks.values())
-        total += sum(batches(ids) for ids in self.clear_values.values())
-        total += sum(batches(ids) for ids in self.clear_tags.values())
-        return total
-
-
-def is_locked(item: PlexItem, names: list[str]) -> bool:
-    """Say whether all the named fields of an item are locked."""
-    return item.locked is not None and all(name in item.locked for name in names)
-
-
-def plan_fill(snapshot: Snapshot, expected: Expected, matched: Matched, lock_fields: bool = True) -> FillPlan:
-    """Compare the state with the catalog and list only the calls that change something.
-
-    With locks on, a value that is right and locked needs no call, and a value that is right and not
-    locked needs a lock. With locks off, a value that is right needs no call, whatever its lock, and every
-    item that holds a locked field gets one unlock call for its fields. A second run on a server that is
-    filled gives an empty plan.
-
-    Args:
-        snapshot: The Plex state with the lock lists
-        expected: The expected values
-        matched: The links between Plex rows and the catalog
-        lock_fields: True to lock the fields that the utility sets, False to unlock every locked field
-
-    Returns:
-        The calls to send
-    """
-    plan = FillPlan()
-
-    def needs_lock(item: PlexItem, names: list[str]) -> bool:
-        return lock_fields and not is_locked(item, names)
-
-    # The title that each matched track holds after the calls: a sort title is compared with it, not with the old title.
-    wanted_titles: dict[int, str] = {}
-    for track, catalog in matched.tracks:
-        wanted_titles[track.row_id] = catalog.title
-        if (track.disc or None) != catalog.disc_position:
-            plan.discs[catalog.disc_position].append(track.row_id)
-        # A catalog track with no track number gets no call: the check reports it.
-        if catalog.track_position is not None and track.index != catalog.track_position:
-            plan.track_numbers[catalog.track_position].append(track.row_id)
-        if track.title != catalog.title:
-            plan.track_titles[catalog.title].append(track.row_id)
-        want_date = year_date(catalog.year)
-        if want_date and (track.date != want_date or track.year != catalog.year or needs_lock(track, ["originallyAvailableAt"])):
-            plan.dates[(TRACK_TYPE, want_date)].append(track.row_id)
-        if track.track_artist != catalog.artist or needs_lock(track, ["originalTitle"]):
-            plan.track_artists[catalog.artist].append(track.row_id)
-        plan_genres(plan, track, track_genres(catalog), lock_fields)
-    for album in snapshot.of_type(ALBUM_TYPE):
-        want = matched.album_expected.get(album.row_id)
-        if want is None or album.row_id in matched.skipped_ids:
-            continue
-        if want.date and (album.date != want.date or album.year != int(want.date[:4]) or needs_lock(album, ["originallyAvailableAt", "year"])):
-            plan.dates[(ALBUM_TYPE, want.date)].append(album.row_id)
-        plan_genres(plan, album, want.genres, lock_fields)
-    for artist in snapshot.of_type(ARTIST_TYPE):
-        want_genres = expected.artists.get(artist.title)
-        if want_genres is not None and artist.row_id not in matched.skipped_ids:
-            plan_genres(plan, artist, want_genres, lock_fields)
-    for item in snapshot.items.values():
-        if item.row_id in matched.skipped_ids:
-            continue
-        item_needs_lock = needs_lock(item, READ_FIELDS[item.item_type] + EMPTY_FIELDS)
-        title = wanted_titles.get(item.row_id, item.title)
-        if item.title_sort != title:
-            plan.sort_titles.append((item.item_type, item.row_id, title))
-        elif needs_lock(item, ["titleSort"]):
-            item_needs_lock = True
-        if item_needs_lock:
-            plan.locks[item.item_type].append(item.row_id)
-        if not lock_fields and item.locked:
-            plan.unlocks[(item.item_type, tuple(sorted(item.locked)))].append(item.row_id)
-        plan_clears(plan, item)
-    return plan
-
-
-def plan_clears(plan: FillPlan, item: PlexItem) -> None:
-    """Add the calls that make the fields of an item empty. A field that is empty needs no call.
-
-    Args:
-        plan: The plan to extend
-        item: An artist, an album, or a track
-    """
-    for name, values in item.extras.items():
-        if name in TAG_FIELDS:
-            for tag in values:
-                plan.clear_tags[(item.item_type, name, tag)].append(item.row_id)
-        else:
-            plan.clear_values[(item.item_type, name)].append(item.row_id)
-
-
-# The rows of the report that count the calls of a fill, by item type, for the dates, the genres, and the sort titles.
-DATE_ROWS = {TRACK_TYPE: "track_date", ALBUM_TYPE: "album_date"}
-GENRE_ROWS = {ARTIST_TYPE: "artist_genres", ALBUM_TYPE: "album_genres", TRACK_TYPE: "track_genres"}
-# The rows of the report for the disc number, the track number, and the title of a track.
-DISC_ROW = "track_disc"
-TRACK_NUMBER_ROW = "track_number"
-TRACK_TITLE_ROW = "track_title"
-SORT_TITLE_ROWS = {item_type: f"sort_title_{name}" for item_type, name in TYPE_NAMES.items()}
-# The names of the clear rows of the report, in the order of the report.
-CLEAR_ROWS = [f"clear_{name}" for name in dict.fromkeys(CLEAR_NAMES.values()) if name != "picture"] + ["clear_picture"]
-
-
-def fill_counts(plan: FillPlan) -> dict[str, int]:
-    """Count the items that a fill plan changes, for each row of the report.
-
-    An item is counted once for each row, however many calls it needs. A row with no item is not in the result.
-
-    Args:
-        plan: The calls of a fill
-
-    Returns:
-        The count of each row: track_disc, track_number, track_title, track_date, album_date, the genre rows,
-        track_artist, the sort title rows, lock, unlock, and clear_<name>
-    """
-    sets: dict[str, set[tuple[int, int]]] = collections.defaultdict(set)
-    for row_name, groups in ((DISC_ROW, plan.discs), (TRACK_NUMBER_ROW, plan.track_numbers), (TRACK_TITLE_ROW, plan.track_titles)):
-        for ids in groups.values():
-            sets[row_name].update((TRACK_TYPE, row_id) for row_id in ids)
-    for (item_type, _), ids in plan.dates.items():
-        sets[DATE_ROWS[item_type]].update((item_type, row_id) for row_id in ids)
-    for (item_type, _), ids in plan.genres.items():
-        sets[GENRE_ROWS[item_type]].update((item_type, row_id) for row_id in ids)
-    for item_type, _, ids in plan.genres_removed:
-        sets[GENRE_ROWS[item_type]].update((item_type, row_id) for row_id in ids)
-    for ids in plan.track_artists.values():
-        sets["track_artist"].update((TRACK_TYPE, row_id) for row_id in ids)
-    for item_type, row_id, _ in plan.sort_titles:
-        sets[SORT_TITLE_ROWS[item_type]].add((item_type, row_id))
-    for item_type, ids in plan.locks.items():
-        sets["lock"].update((item_type, row_id) for row_id in ids)
-    for (item_type, _), ids in plan.unlocks.items():
-        sets["unlock"].update((item_type, row_id) for row_id in ids)
-    for (item_type, name), ids in plan.clear_values.items():
-        sets[f"clear_{CLEAR_NAMES[name]}"].update((item_type, row_id) for row_id in ids)
-    for (item_type, name, _), ids in plan.clear_tags.items():
-        sets[f"clear_{CLEAR_NAMES[name]}"].update((item_type, row_id) for row_id in ids)
-    return {name: len(items) for name, items in sets.items() if items}
-
-
-def plan_genres(plan: FillPlan, item: PlexItem, want: list[str], lock_fields: bool = True) -> None:
-    """Add the calls that make the genres of an item equal to the wanted list, and lock them (with locks on).
-
-    Args:
-        plan: The plan to extend
-        item: An artist, an album, or a track
-        want: The wanted genres, in order
-        lock_fields: False when the genres need no lock
-    """
-    if item.genres == want and (not lock_fields or is_locked(item, ["genre"])):
-        return
-    for genre in item.genres:
-        if genre not in want:
-            plan.genres_removed.append((item.item_type, genre, [item.row_id]))
-    if want:
-        plan.genres[(item.item_type, tuple(want))].append(item.row_id)
-
-
-def apply_fill(
-    client: PlexClient, section: int, plan: FillPlan, progress: Optional[Callable[[int], None]] = None
-) -> int:
-    """Send the calls of a plan to the test server.
-
-    Args:
-        client: The client of the test server
-        section: The Plex section id
-        plan: The calls to send
-        progress: A function that is called with 1 after each call (default: none)
-
-    Returns:
-        The number of calls sent
-    """
-    sent = 0
-
-    def tick() -> None:
-        if progress is not None:
-            progress(1)
-
-    def batches(ids: list[int]):
-        for start in range(0, len(ids), BATCH_SIZE):
-            yield ids[start:start + BATCH_SIZE]
-
-    # The titles are sent before the sort titles, so a sort title is the last word on a changed title.
-    # sorted() cannot compare None with a number, so the discs are sorted with the empty disc first.
-    for disc, ids in sorted(plan.discs.items(), key=lambda pair: (pair[0] is not None, pair[0] or 0)):
-        for batch in batches(ids):
-            client.set_disc(section, batch, disc)
-            sent += 1
-            tick()
-    for number, ids in sorted(plan.track_numbers.items()):
-        for batch in batches(ids):
-            client.set_track_number(section, batch, number)
-            sent += 1
-            tick()
-    for title, ids in sorted(plan.track_titles.items()):
-        for batch in batches(ids):
-            client.set_track_title(section, batch, title)
-            sent += 1
-            tick()
-    for item_type, genre, ids in plan.genres_removed:
-        for batch in batches(ids):
-            client.remove_genre(section, item_type, batch, genre)
-            sent += 1
-            tick()
-    for (item_type, date), ids in sorted(plan.dates.items()):
-        for batch in batches(ids):
-            client.set_date(section, item_type, batch, date)
-            sent += 1
-            tick()
-    for (item_type, genres), ids in sorted(plan.genres.items()):
-        for batch in batches(ids):
-            client.set_genres(section, item_type, batch, list(genres))
-            sent += 1
-            tick()
-    for artist, ids in sorted(plan.track_artists.items()):
-        for batch in batches(ids):
-            client.set_track_artist(section, batch, artist)
-            sent += 1
-            tick()
-    for item_type, row_id, text in plan.sort_titles:
-        client.set_sort_title(section, item_type, row_id, text)
-        sent += 1
-        tick()
-    for item_type, ids in plan.locks.items():
-        fields = {f"{name}.locked": 1 for name in READ_FIELDS[item_type] + EMPTY_FIELDS + ["titleSort"]}
-        for batch in batches(ids):
-            client.edit_items(section, item_type, batch, fields)
-            sent += 1
-            tick()
-    for (item_type, name), ids in sorted(plan.clear_values.items()):
-        for batch in batches(ids):
-            client.clear_value(section, item_type, batch, name)
-            sent += 1
-            tick()
-    for (item_type, name, tag), ids in sorted(plan.clear_tags.items()):
-        for batch in batches(ids):
-            client.remove_tag(section, item_type, batch, name, tag)
-            sent += 1
-            tick()
-    # The unlocks go last, so that no later call locks a field again.
-    for (item_type, names), ids in sorted(plan.unlocks.items()):
-        fields = {f"{name}.locked": 0 for name in names}
-        for batch in batches(ids):
-            client.edit_items(section, item_type, batch, fields)
-            sent += 1
-            tick()
-    return sent

@@ -6,7 +6,7 @@
 ### URL: <https://www.linkedin.com/in/joshamilton/>
 ### URL: <https://github.com/joshamilton/plex-tagger>
 ### All rights reserved.
-### The record of one change, the context of one run, and the report of changes.
+### The record of one row of the report, and the report of a run.
 ################################################################################
 
 ################################################################################
@@ -14,33 +14,22 @@
 ################################################################################
 
 # Standard library imports
-import argparse
 import csv
 import logging
-import sqlite3
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, fields
 from pathlib import Path
-from typing import TYPE_CHECKING, Optional
+from typing import Optional
 
 # Local imports
-from plex_api import PlexClient
-from plex_data import (
-    find_library_sections,
-    open_catalog,
-    open_library_database,
-    prepare_copies,
-)
-from plex_tagger_helper import CATALOG_FILE_NAME, format_csv_value
-
-if TYPE_CHECKING:
-    from scratch_server import ScratchServer
+from plex_tagger_helper import format_csv_value
 
 ################################################################################
 ### Constants
 ################################################################################
 
 REPORT_FILE_NAME = "plex_tagger_changes.csv"
-STATUSES = ["planned", "applied", "skipped", "failed"]
+# planned: a dry run; applied: done; skipped: reported and not changed; passed and failed: the result of a check.
+STATUSES = ["planned", "applied", "skipped", "passed", "failed"]
 
 logger = logging.getLogger(__name__)
 
@@ -53,12 +42,11 @@ class Change:
     """One row of the report: one kind of change in the library of the run.
 
     Attributes:
-        item_type: The kind of change, for example "rescan_track", "artist_title", "album_title", "merge_artist",
-            "track_title", "track_number", "track_disc", "track_date", "clear_summary", "delete_settings",
-            or "check_track_title"
-        count: The number of items (or rows) that the change covers, or None when a dry run cannot predict it
-        method: "api" or "sql", or empty for a row that only reports a problem of the files or the catalog
-        status: "planned", "applied", "skipped", or "failed"
+        item_type: The kind of change or check, for example "new_album", "track_titles", "delete_views", or
+            "check_catalog" (the README lists every name)
+        count: The number of items (or rows) that the change covers, or the number of problems of a check
+        method: "sql", "api", or "check", or empty for a row that only reports a problem of the files or the catalog
+        status: One of STATUSES
         message: Empty, or text that tells what to act on: every example, or the problems of a failed check
     """
 
@@ -69,79 +57,8 @@ class Change:
     message: str = ""
 
 
-# The columns of the report, in the order of the fields of Change.
-REPORT_COLUMNS = [f.name for f in fields(Change)]
-
-################################################################################
-### The context of a run
-################################################################################
-
-@dataclass
-class RunContext:
-    """What the steps of one run need.
-
-    Attributes:
-        args: The parsed arguments
-        paths: The paths of the working copies, by key
-        library: The library the run works on, "lossless" or "lossy"
-        sections: The Plex section ids of the library
-        library_database: The read-only connection to the Plex library database
-        catalog: The read-only connection to the catalog database of the library
-        client: The Plex client of the test server. It is None in a dry run, and is set when the test server is ready
-        scratch: The test server itself (the SQL step must stop and start it). It is None in a dry run
-        report: The changes of the run, in order. The run fills it, and writes it to the report file
-        state: What the steps keep between them, by name (for example the counts that its last check found)
-    """
-
-    args: argparse.Namespace
-    paths: dict[str, Path]
-    library: str
-    sections: list[int]
-    library_database: sqlite3.Connection
-    catalog: sqlite3.Connection
-    client: Optional[PlexClient] = None
-    scratch: Optional["ScratchServer"] = None
-    report: list[Change] = field(default_factory=list)
-    state: dict = field(default_factory=dict)
-
-    @classmethod
-    def from_arguments(cls, args: argparse.Namespace) -> "RunContext":
-        """Copy the newest databases and open the copies. The client is set later.
-
-        Args:
-            args: The parsed arguments
-
-        Returns:
-            The context of the run
-
-        Raises:
-            FileNotFoundError: If a source file is missing
-            ValueError: If a copy fails its check, or the library has no section
-        """
-        sources = {
-            "library": args.plex_library_db,
-            "blobs": args.plex_blobs_db,
-            "catalog": args.dir / CATALOG_FILE_NAME,
-        }
-        paths = prepare_copies(sources, args.data_dir, args.catalog_dir)
-
-        library_database = open_library_database(paths["library"])
-        try:
-            sections = find_library_sections(library_database)[args.library]
-            if not sections:
-                raise ValueError(f"The Plex database has no music section for the {args.library} library")
-            logger.info(f"The {args.library} library is Plex section {', '.join(str(i) for i in sections)}")
-            catalog = open_catalog(paths["catalog"])
-        except Exception:
-            library_database.close()
-            raise
-
-        return cls(args, paths, args.library, sections, library_database, catalog)
-
-    def close(self) -> None:
-        """Close the connections to the working copies."""
-        self.library_database.close()
-        self.catalog.close()
+# The columns of the report, in the order of the fields of Change. The message goes to the log only.
+REPORT_COLUMNS = [f.name for f in fields(Change) if f.name != "message"]
 
 ################################################################################
 ### The report

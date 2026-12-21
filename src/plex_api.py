@@ -19,7 +19,7 @@ import logging
 import sqlite3
 import time
 from pathlib import Path
-from typing import Callable, Iterator, Optional, Union
+from typing import Callable, Iterator, Optional
 
 # Third-party imports
 import requests
@@ -56,8 +56,6 @@ DAMAGE_TEXTS = ("malformed", "corrupt")
 sleep = time.sleep
 clock = time.monotonic
 
-# The number of items in one fill call or one read of items by id.
-BATCH_SIZE = 100
 READ_BATCH_SIZE = 50
 
 # The number of items in one page of a list of a section.
@@ -161,25 +159,21 @@ class PlexClient:
     """A client of one Plex server.
 
     The token goes only in the request header, and the client never logs a
-    header. The calls that a rule needs are added in the session of that rule.
-
-    A call that sets or clears a field locks it ("and lock it" in the calls below). With lock_fields
-    False the same call unlocks the field instead (lock_entry).
+    header. A run uses the client to scan, to read the library, and to search.
+    It writes no value through the API: the repair writes with the SQLite of Plex.
     """
 
     def __init__(
-        self, url: str, token: str, lock_fields: bool = True, database_file: Optional[Path] = None,
+        self, url: str, token: str, database_file: Optional[Path] = None,
         error_reader: Optional[Callable[[], list[str]]] = None,
     ) -> None:
-        """Keep the address of the server, the token, and the choice about locks.
+        """Keep the address of the server and the token.
 
         Args:
             url: The address of the server, for example http://<nas-address>:<test-port>
             token: The Plex token
-            lock_fields: True to lock every field that a call sets or clears. False to send the unlock
-                (locked=0) in its place, so that no call leaves a field locked.
             database_file: The library database of the server, on a disk of this machine, or None. With a file
-                the counts (count_items, count_analyzed_tracks) are read from the file and not from the API,
+                the counts (count_items) are read from the file and not from the API,
                 because the API counts are heavy for Plex. A file that is read through a network share is not
                 safe for a database in WAL mode, so a run on another machine passes None. After one failed read
                 the client sets this to None and uses the API.
@@ -190,19 +184,7 @@ class PlexClient:
         self.url = url.rstrip("/")
         self.error_reader = error_reader
         self.token = token
-        self.lock_fields = lock_fields
         self.database_file = database_file
-
-    def lock_entry(self, name: str) -> dict:
-        """The query argument that locks a field, or unlocks it when locks are off.
-
-        Args:
-            name: The name of the field, as the lock list of Plex names it
-
-        Returns:
-            For example {"title.locked": 1}, or {"title.locked": 0} when locks are off
-        """
-        return {f"{name}.locked": 1 if self.lock_fields else 0}
 
     def request(
         self,
@@ -376,22 +358,6 @@ class PlexClient:
         item.setdefault("librarySectionID", container.get("librarySectionID"))
         return item
 
-    def merge_items(self, survivor: int, others: list[int]) -> None:
-        """Merge items into one. The item in the path survives (tested on a test server).
-
-        The albums and tracks of the other items move to the survivor, and the
-        other items are deleted. Only artists of one section are tested.
-
-        Args:
-            survivor: The row id of the item that stays
-            others: The row ids of the items that are merged into it
-
-        Raises:
-            PlexServerError: If the server does not answer or answers with an error
-        """
-        ids = ",".join(str(other) for other in others)
-        self.request("PUT", f"/library/metadata/{survivor}/merge?ids={ids}")
-        logger.info(f"Merged items {ids} into item {survivor}")
 
     ############################################################################
     ### Reads
@@ -522,36 +488,6 @@ class PlexClient:
         )
         return int(container.get("totalSize", 0))
 
-    def count_analyzed_tracks(self, section_id: int) -> int:
-        """Count the tracks of a library that Plex has analyzed (tested, docs/plex-access.md, section 3, item 14).
-
-        A track gets its duration (and its audio codec) when Plex analyzes the file. The filter on the duration
-        counts the tracks that have one, whatever their codec. The request does not list the tracks. With a
-        database file the count is the number of tracks that have a media item with a duration (the column
-        duration of metadata_items is not set, so it is not used). Both give the same number (tested).
-
-        Args:
-            section_id: The Plex section id
-
-        Returns:
-            The number of tracks that are analyzed
-        """
-        if self.database_file is not None:
-            try:
-                rows = self.read_count_from_database(
-                    "SELECT count(DISTINCT metadata_item_id) FROM media_items "
-                    "WHERE library_section_id = ? AND duration IS NOT NULL",
-                    (section_id,),
-                )
-                return int(rows[0][0])
-            except (sqlite3.Error, OSError) as e:
-                self.stop_reading_database(e)
-        container = self.get_container(
-            f"/library/sections/{section_id}/all",
-            {"type": 10, "duration>>": 0, "X-Plex-Container-Start": 0, "X-Plex-Container-Size": 0},
-            timeout=COUNT_TIMEOUT_SECONDS,
-        )
-        return int(container.get("totalSize", 0))
 
     def read_batch_by_id(self, row_ids: list[int]) -> list[dict]:
         """Read one batch of items by row id, with all their genres.
@@ -662,190 +598,3 @@ class PlexClient:
             section_id: The Plex section id
         """
         self.request("PUT", f"/library/sections/{section_id}/emptyTrash", ignore_timeout=True)
-
-    def create_music_section(self, name: str, folders: list[str]) -> int:
-        """Create a music library, as in the test of the test server (tested). It scans at once.
-
-        The two settings that the call can set are set afterward.
-
-        Args:
-            name: The name of the new library
-            folders: The absolute folders of the library
-
-        Returns:
-            The section id that Plex gave to the library
-
-        Raises:
-            PlexServerError: If the call fails or the new library is not in the list
-        """
-        before = {int(section["key"]) for section in self.list_sections()}
-        self.request(
-            "POST", "/library/sections",
-            {
-                "name": name, "type": "artist", "agent": "com.plexapp.agents.none",
-                "scanner": "Plex Music Scanner", "language": "xn", "location": folders,
-            },
-        )
-        new_ids = [int(section["key"]) for section in self.list_sections() if int(section["key"]) not in before]
-        if len(new_ids) != 1:
-            raise PlexServerError(f"After the creation of {name!r} the server shows {len(new_ids)} new libraries")
-        self.request("PUT", f"/library/sections/{new_ids[0]}/prefs", {"albumSort": 1})
-        self.request("PUT", f"/library/sections/{new_ids[0]}/prefs", {"augmentWithSharedContent": "false"})
-        return new_ids[0]
-
-    def delete_section(self, section_id: int) -> None:
-        """Delete a library. The server answers late and does not answer other calls meanwhile (tested).
-
-        Args:
-            section_id: The Plex section id
-        """
-        self.request("DELETE", f"/library/sections/{section_id}", ignore_timeout=True)
-
-    ############################################################################
-    ### Fill calls (tested: docs/plex-access.md, section 3)
-    ############################################################################
-
-    def edit_items(self, section_id: int, item_type: int, row_ids: list[int], fields: dict) -> None:
-        """Set fields of items of one type in one call.
-
-        Args:
-            section_id: The Plex section id
-            item_type: 8, 9, or 10
-            row_ids: The row ids, at most BATCH_SIZE
-            fields: The query arguments that name the fields, for example {"titleSort.value": "x"}
-        """
-        params: dict[str, Union[str, int, list]] = {"type": item_type, "id": ",".join(str(row_id) for row_id in row_ids)}
-        params.update(fields)
-        self.request("PUT", f"/library/sections/{section_id}/all", params, retry_busy=True)
-
-    def set_date(self, section_id: int, item_type: int, row_ids: list[int], date_text: str) -> None:
-        """Set the date and lock it. The year follows the date. A track locks only the date, an album the date and the year.
-
-        Args:
-            section_id: The Plex section id
-            item_type: 9 or 10
-            row_ids: The row ids
-            date_text: The date as YYYY-MM-DD
-        """
-        self.edit_items(
-            section_id, item_type, row_ids,
-            {"originallyAvailableAt.value": date_text, **self.lock_entry("originallyAvailableAt")},
-        )
-
-    def set_genres(self, section_id: int, item_type: int, row_ids: list[int], genres: list[str]) -> None:
-        """Add genres in the given order and lock them. A genre that is already there is not duplicated.
-
-        Args:
-            section_id: The Plex section id
-            item_type: 8 or 9
-            row_ids: The row ids
-            genres: The genre names, in order
-        """
-        fields: dict = {f"genre[{number}].tag.tag": genre for number, genre in enumerate(genres)}
-        fields.update(self.lock_entry("genre"))
-        self.edit_items(section_id, item_type, row_ids, fields)
-
-    def remove_tag(self, section_id: int, item_type: int, row_ids: list[int], field: str, name: str) -> None:
-        """Remove one tag from items, and lock the field. One call removes one name only (tested).
-
-        Args:
-            section_id: The Plex section id
-            item_type: 8, 9, or 10
-            row_ids: The row ids
-            field: The tag field: genre, collection, country, label, mood, style, format, subformat, or similar
-            name: The name of the tag, as Plex shows it
-        """
-        self.edit_items(section_id, item_type, row_ids, {f"{field}[].tag.tag-": name, **self.lock_entry(field)})
-
-    def remove_genre(self, section_id: int, item_type: int, row_ids: list[int], genre: str) -> None:
-        """Remove one genre from items.
-
-        Args:
-            section_id: The Plex section id
-            item_type: 8, 9, or 10
-            row_ids: The row ids
-            genre: The genre name
-        """
-        self.remove_tag(section_id, item_type, row_ids, "genre", genre)
-
-    def clear_value(self, section_id: int, item_type: int, row_ids: list[int], field: str) -> None:
-        """Make a field empty and lock it, so that a later scan does not fill it again (tested).
-
-        This clears the text and number fields (summary, studio, tagline, contentRating, audienceRating,
-        and rating) and the pictures (thumb, art, banner, theme, clearLogo, and squareArt).
-
-        Args:
-            section_id: The Plex section id
-            item_type: 8, 9, or 10
-            row_ids: The row ids
-            field: The name of the field
-        """
-        self.edit_items(section_id, item_type, row_ids, {f"{field}.value": "", **self.lock_entry(field)})
-
-    def set_track_artist(self, section_id: int, row_ids: list[int], artist: str) -> None:
-        """Set the track artist (the field originalTitle) of tracks and lock it.
-
-        Args:
-            section_id: The Plex section id
-            row_ids: The row ids
-            artist: The text for all the tracks, or an empty text to clear it
-        """
-        self.edit_items(
-            section_id, TRACK_TYPE, row_ids, {"originalTitle.value": artist, **self.lock_entry("originalTitle")}
-        )
-
-    def set_disc(self, section_id: int, row_ids: list[int], disc: Optional[int]) -> None:
-        """Set the disc number of tracks and lock it (tested, docs/plex-access.md, section 3, item 8).
-
-        Args:
-            section_id: The Plex section id
-            row_ids: The row ids
-            disc: The disc number, or None to clear it (an empty value with the lock)
-        """
-        self.edit_items(
-            section_id, TRACK_TYPE, row_ids,
-            {"absoluteIndex.value": "" if disc is None else disc, **self.lock_entry("absoluteIndex")},
-        )
-
-    def set_track_number(self, section_id: int, row_ids: list[int], number: int) -> None:
-        """Set the track number of tracks and lock it.
-
-        Args:
-            section_id: The Plex section id
-            row_ids: The row ids
-            number: The track number
-        """
-        self.edit_items(section_id, TRACK_TYPE, row_ids, {"index.value": number, **self.lock_entry("index")})
-
-    def set_track_title(self, section_id: int, row_ids: list[int], title: str) -> None:
-        """Set the title of tracks and lock it.
-
-        Args:
-            section_id: The Plex section id
-            row_ids: The row ids
-            title: The title for all the tracks
-        """
-        self.edit_items(section_id, TRACK_TYPE, row_ids, {"title.value": title, **self.lock_entry("title")})
-
-    def set_item_title(self, row_id: int, title: str) -> None:
-        """Rename one album or one artist and lock the title. The call merges nothing (tested).
-
-        Args:
-            row_id: The row id of the album or the artist
-            title: The new title or name
-
-        Raises:
-            PlexServerError: If the server does not answer or answers with an error
-        """
-        self.request("PUT", f"/library/metadata/{row_id}", {"title.value": title, **self.lock_entry("title")}, retry_busy=True)
-
-    def set_sort_title(self, section_id: int, item_type: int, row_id: int, text: str) -> None:
-        """Set the sort title of one item and lock it.
-
-        Args:
-            section_id: The Plex section id
-            item_type: 8, 9, or 10
-            row_id: The row id
-            text: The sort title
-        """
-        self.edit_items(section_id, item_type, [row_id], {"titleSort.value": text, **self.lock_entry("titleSort")})

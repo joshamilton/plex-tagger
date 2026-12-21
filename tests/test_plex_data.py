@@ -1,7 +1,8 @@
 ################################################################################
 ### test_plex_data.py
 ### Copyright (c) 2026, Joshua J. Hamilton
-### Tests of src/plex_data.py: the copy step, the section ids, and relative_path.
+### Tests of src/plex_data.py: the check of a catalog, the section ids, the paths,
+### the catalog tracks, and the extra folders.
 ################################################################################
 
 import sqlite3
@@ -17,104 +18,14 @@ from plex_data import (
     find_library_sections,
     is_below,
     open_catalog,
-    open_library_database,
     plex_folder,
-    prepare_copies,
     read_catalog_tracks,
     read_extra_folders,
-    read_test_set,
     relative_folder,
     relative_path,
 )
 
 from conftest import build_database
-
-################################################################################
-### prepare_copies
-################################################################################
-
-def source_files(tree):
-    return {
-        "library": tree["source"] / "com.plexapp.plugins.library.db",
-        "blobs": tree["source"] / "com.plexapp.plugins.library.blobs.db",
-        "catalog": tree["dir"] / "catalog.db",
-    }
-
-
-def copy_all(tree):
-    return prepare_copies(source_files(tree), tree["data"], tree["catalog"])
-
-
-def test_prepare_copies_copies_the_three_databases(source_tree):
-    copies = copy_all(source_tree)
-    assert set(copies) == {"library", "blobs", "catalog"}
-    assert copies["library"] == source_tree["data"] / "com.plexapp.plugins.library.db"
-    assert copies["catalog"] == source_tree["catalog"] / "catalog.db"
-    assert all(path.exists() for path in copies.values())
-
-
-def test_prepare_copies_copies_every_file_every_time(source_tree, make_catalog_database):
-    copy_all(source_tree)
-    # A newer source with more rows replaces the working copy at the next run.
-    make_catalog_database(source_tree["dir"] / "catalog.db", tracks=7)
-    copies = copy_all(source_tree)
-    connection = open_catalog(copies["catalog"])
-    assert connection.execute("SELECT COUNT(*) FROM tracks").fetchone()[0] == 7
-    connection.close()
-
-
-def test_prepare_copies_does_not_change_the_sources(source_tree):
-    before = {p: p.read_bytes() for p in source_files(source_tree).values()}
-    copy_all(source_tree)
-    assert {p: p.read_bytes() for p in source_files(source_tree).values()} == before
-    assert sorted(p.name for p in source_tree["source"].iterdir()) == sorted(
-        ["com.plexapp.plugins.library.db", "com.plexapp.plugins.library.blobs.db"]
-    )
-
-
-@pytest.mark.parametrize("key", ["library", "blobs", "catalog"])
-def test_prepare_copies_raises_for_a_missing_source_file(source_tree, key):
-    sources = source_files(source_tree)
-    sources[key] = sources[key].with_name("nonexistent.db")
-    with pytest.raises(FileNotFoundError):
-        prepare_copies(sources, source_tree["data"], source_tree["catalog"])
-
-
-def test_each_source_can_be_in_its_own_folder(source_tree, tmp_path):
-    sources = source_files(source_tree)
-    moved = {}
-    for index, (key, path) in enumerate(sources.items()):
-        target = tmp_path / f"folder{index}" / "any-name.db"
-        target.parent.mkdir()
-        target.write_bytes(path.read_bytes())
-        moved[key] = target
-    copies = prepare_copies(moved, source_tree["data"], source_tree["catalog"])
-    assert copies["library"].name == "com.plexapp.plugins.library.db"
-    assert copies["catalog"].name == "catalog.db"
-
-
-def test_prepare_copies_raises_for_a_missing_file(source_tree):
-    (source_tree["source"] / "com.plexapp.plugins.library.blobs.db").unlink()
-    with pytest.raises(FileNotFoundError):
-        copy_all(source_tree)
-
-
-def test_a_cut_off_plex_copy_is_deleted(source_tree):
-    path = source_tree["source"] / "com.plexapp.plugins.library.db"
-    build_database(path, ["CREATE TABLE a (x)"], rows=2000)
-    data = path.read_bytes()
-    path.write_bytes(data[: len(data) // 2])
-    with pytest.raises(ValueError):
-        copy_all(source_tree)
-    assert not (source_tree["data"] / "com.plexapp.plugins.library.db").exists()
-
-
-def test_a_catalog_copy_is_checked(source_tree):
-    # A catalog without a tracks table fails the check, is deleted, and stops the copy.
-    build_database(source_tree["dir"] / "catalog.db", ["CREATE TABLE meta (x)"])
-    with pytest.raises(ValueError):
-        copy_all(source_tree)
-    assert not (source_tree["catalog"] / "catalog.db").exists()
 
 
 def test_check_catalog(tmp_path, make_catalog_database):
@@ -125,27 +36,13 @@ def test_check_catalog(tmp_path, make_catalog_database):
 ### Read-only access
 ################################################################################
 
-def test_the_working_copies_are_opened_read_only(source_tree):
-    import sqlite3
-
-    copies = copy_all(source_tree)
-    connection = open_library_database(copies["library"])
-    with pytest.raises(sqlite3.OperationalError):
-        connection.execute("CREATE TABLE should_fail (x)")
-    connection.close()
-
-
-def test_open_library_database_raises_for_a_missing_file(tmp_path):
-    with pytest.raises(FileNotFoundError):
-        open_library_database(tmp_path / "missing.db")
 
 ################################################################################
 ### find_library_sections
 ################################################################################
 
 def test_find_library_sections_matches_by_folder(source_tree):
-    copies = copy_all(source_tree)
-    connection = open_library_database(copies["library"])
+    connection = open_catalog(source_tree["source"] / "com.plexapp.plugins.library.db")
     assert find_library_sections(connection) == {"lossless": [10], "lossy": [8]}
     connection.close()
 
@@ -155,7 +52,7 @@ def test_find_library_sections_does_not_use_fixed_ids(tmp_path, make_library_dat
         tmp_path / "other.db",
         sections=[(41, 8, "/volume1/TheLibrary/Audio/Lossless"), (42, 8, "/volume1/TheLibrary/Audio/Lossy/")],
     )
-    connection = open_library_database(path)
+    connection = open_catalog(path)
     assert find_library_sections(connection) == {"lossless": [41], "lossy": [42]}
     connection.close()
 
@@ -168,7 +65,7 @@ def test_find_library_sections_ignores_other_music_folders_and_types(tmp_path, m
             (2, 2, "/volume1/TheLibrary/Audio/Lossless"),
         ],
     )
-    connection = open_library_database(path)
+    connection = open_catalog(path)
     assert find_library_sections(connection) == {"lossless": [], "lossy": []}
     connection.close()
 
@@ -205,13 +102,6 @@ def test_relative_path_raises_for_an_unknown_library():
     with pytest.raises(ValueError):
         relative_path("/music/Lossy/A/B.mp3", "other")
 
-
-def test_a_missing_source_stops_the_run_before_any_copy(source_tree):
-    sources = source_files(source_tree)
-    sources["catalog"] = sources["catalog"].with_name("nonexistent.db")
-    with pytest.raises(FileNotFoundError):
-        prepare_copies(sources, source_tree["data"], source_tree["catalog"])
-    assert not source_tree["data"].exists()
 
 
 ################################################################################
@@ -352,37 +242,3 @@ def test_an_extra_folder_with_a_catalog_track_below_it_passes():
 def test_an_extra_folder_that_is_outside_the_library_or_empty_raises_value_error(folder, message):
     with pytest.raises(ValueError, match=message):
         check_extra_folders([folder], "lossless", tracks_of("Rock/.x/A/[2000] B/1 - t.flac"))
-
-################################################################################
-### Test set
-################################################################################
-
-def write_test_set(tmp_path, content):
-    path = tmp_path / "set.yml"
-    path.write_text(content)
-    return path
-
-
-def test_a_test_set_is_read(tmp_path):
-    test_set = read_test_set(write_test_set(tmp_path, (
-        "name: first-set\nlibrary: lossless\nfolders:\n  - /volume1/TheLibrary/Audio/Lossless/Jazz/\n")))
-    assert (test_set.name, test_set.library, test_set.folders) == (
-        "first-set", "lossless", ["/volume1/TheLibrary/Audio/Lossless/Jazz"])
-
-
-@pytest.mark.parametrize("content", [
-    "name: a\nlibrary: lossless\n",
-    "name: a b\nlibrary: lossless\nfolders: [/volume1/TheLibrary/Audio/Lossless/J]\n",
-    "name: a\nlibrary: classical\nfolders: [/x]\n",
-    "name: a\nlibrary: lossless\nfolders: []\n",
-    "name: a\nlibrary: lossless\nfolders: [/volume1/TheLibrary/Audio/Lossy/J]\n",
-    "name: a\nlibrary: lossless\nfolders: [/volume1/TheLibrary/Audio/Lossless]\n",
-])
-def test_a_test_set_of_the_wrong_form_raises_value_error(tmp_path, content):
-    with pytest.raises(ValueError):
-        read_test_set(write_test_set(tmp_path, content))
-
-
-def test_a_missing_test_set_raises_file_not_found(tmp_path):
-    with pytest.raises(FileNotFoundError):
-        read_test_set(tmp_path / "missing.yml")

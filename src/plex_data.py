@@ -29,10 +29,6 @@ import yaml
 
 # Local imports
 from plex_tagger_helper import (
-    CATALOG_FILE_NAME,
-    DATABASE_FILES,
-    check_database,
-    copy_and_check,
     open_database,
 )
 
@@ -80,53 +76,10 @@ def check_catalog(path: Path) -> bool:
     return True
 
 
-def prepare_copies(sources: dict[str, Path], data_dir: Path, catalog_dir: Path) -> dict[str, Path]:
-    """Copy the newest databases to the working folders, and check each copy.
-
-    Every file is copied every time. The sources are only read.
-
-    Args:
-        sources: The source file of each database, by key: "library", "blobs", and "catalog"
-        data_dir: Folder for the working copies of the Plex databases
-        catalog_dir: Folder for the working copy of the catalog database
-
-    Returns:
-        The paths of the working copies, by key: "library", "blobs", and "catalog"
-
-    Raises:
-        FileNotFoundError: If a source file is missing
-        ValueError: If a copy fails its check
-    """
-    # Check every source first, so that a missing file stops the run before any copy.
-    for source in sources.values():
-        if not source.exists():
-            raise FileNotFoundError(f"Source file not found: {source}")
-
-    copies: dict[str, Path] = {}
-    for label, file_name in DATABASE_FILES.items():
-        copies[label] = data_dir / file_name
-        copy_and_check(sources[label], copies[label], check_database)
-    copies["catalog"] = catalog_dir / CATALOG_FILE_NAME
-    copy_and_check(sources["catalog"], copies["catalog"], check_catalog)
-    return copies
 
 ################################################################################
 ### Read-only access functions
 ################################################################################
-
-def open_library_database(path: Path) -> sqlite3.Connection:
-    """Open the working copy of the Plex library database, read-only.
-
-    Args:
-        path: The working copy
-
-    Returns:
-        An open read-only connection
-
-    Raises:
-        FileNotFoundError: If the file does not exist
-    """
-    return open_database(path)
 
 
 def open_catalog(path: Path) -> sqlite3.Connection:
@@ -403,53 +356,3 @@ def check_extra_folders(folders: list[str], library: str, tracks: list[CatalogTr
             raise ValueError(f"The catalog of the {library} library has no track below the extra folder {folder}")
 
 
-@dataclass(frozen=True)
-class TestSet:
-    """A set of folders for a test on real files (the option --test-set).
-
-    Attributes:
-        name: The name of the set, used in the name of the test library
-        library: "lossless" or "lossy"
-        folders: The absolute Plex folders of the set
-    """
-
-    __test__ = False  # A name that starts with Test is not a test class for pytest.
-
-    name: str
-    library: str
-    folders: list[str]
-
-
-def read_test_set(path: Path) -> TestSet:
-    """Read the YAML file of a test set: the keys name, library, and folders.
-
-    Args:
-        path: The YAML file
-
-    Returns:
-        The test set. The folders are NFC text without a closing slash.
-
-    Raises:
-        FileNotFoundError: If the file does not exist
-        ValueError: If the file is not valid YAML, lacks a key, or names a folder outside its library
-    """
-    if not path.is_file():
-        raise FileNotFoundError(f"Test set file not found: {path}")
-    try:
-        content = yaml.safe_load(path.read_text(encoding="utf-8"))
-    except yaml.YAMLError as e:
-        raise ValueError(f"{path} is not valid YAML: {e}") from None
-    if not isinstance(content, dict) or set(content) != {"name", "library", "folders"}:
-        raise ValueError(f"{path} must be a mapping with the keys name, library, and folders")
-    name, library, folders = content["name"], content["library"], content["folders"]
-    if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", name):
-        raise ValueError(f"{path}: name must be letters, digits, hyphens, and underscores")
-    if library not in LIBRARIES:
-        raise ValueError(f"{path}: library must be one of {', '.join(LIBRARIES)}")
-    if not isinstance(folders, list) or not folders or not all(isinstance(folder, str) and folder for folder in folders):
-        raise ValueError(f"{path}: folders must be a list of folder paths")
-    cleaned = [unicodedata.normalize("NFC", folder).rstrip("/") for folder in folders]
-    for folder in cleaned:
-        if not relative_folder(folder, library):
-            raise ValueError(f"{path}: {folder} is the library folder itself")
-    return TestSet(name, library, cleaned)

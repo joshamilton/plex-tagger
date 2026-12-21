@@ -67,6 +67,8 @@ The tag types in `tags.tag_type` are: 1 genre, 2 collection, 8 country, 11 label
 
 - The exception is for albums with year `1970`, which Plex stores as 0.
 
+- A date before 1970 is a negative number: January 1 of the year, 00:00 UTC, as seconds before 1970 (`calendar.timegm`). In Plex's own backup of 2026-12-18, all 1,595 music albums with a year before 1970 held exactly that value, and 16,997 of the 17,126 albums with a year and a date held January 1 of their year.
+
 ### 4.2 Duplicate rows
 
 - A duplicate artist group is two or more rows with the same library and `title`.
@@ -78,6 +80,8 @@ The tag types in `tags.tag_type` are: 1 genre, 2 collection, 8 country, 11 label
 - The tracks of a duplicate album group can be in the same folder or in more than one folder.
 
 - The `guid` of an album row contains its own row id, so it does not identify duplicates.
+
+- The column `hash` of an item is the SHA-1 of its `guid` text, as 40 lowercase hex digits. This held for all 265,652 rows of `metadata_items` with a `guid` and a `hash` in Plex's own backup of 2026-12-18 (260,795 of them in the two music sections), which no tool of this repo had changed. A row whose `guid` changes needs a new `hash`, or the pictures of its bundle folder (section 4.8) are looked up under the wrong name.
 
 - The `guid` of a track row has the form `com.plexapp.agents.none://<album row id>/<disc>/<track number>?lang=<language>`, so it contains the row id of its album. A library that is made again gets new row ids and therefore new guids for all tracks.
 
@@ -104,7 +108,7 @@ The tag types in `tags.tag_type` are: 1 genre, 2 collection, 8 country, 11 label
 
 ### 4.4 Locks
 
-`user_fields` holds the locked fields of an item. It is empty when no field is locked. A locked item has text such as `lockedFields=13|14`, with the lock numbers separated by `|`.
+`user_fields` holds the locked fields of an item. It is empty when no field is locked. A locked item has text such as `lockedFields=13|14`, with the lock numbers separated by `|`. An item whose fields were all unlocked through the API can hold `lockedFields=` with an empty list, which also means no lock (Plex's backup of 2026-12-18 had 17,893 such music rows: every Lossy track, 250 Lossy albums, 10 Lossy artists, and 2 Lossless albums, nearly all last updated by the API calls of the old utility on 2026-12-17). The repair writes an empty text in its place.
 
 ### 4.5 Sort titles
 
@@ -117,6 +121,8 @@ The tag types in `tags.tag_type` are: 1 genre, 2 collection, 8 country, 11 label
 - `metadata_items.tags_genre` is a text copy of the genres, separated by `|`. For an artist it can list fewer genres than the taggings.
 
 - `tags_genre` can be empty for an item that has genre taggings.
+
+- A track can hold genres the same way, through `taggings` and `tags_genre`. After the repair of the Lossless library gave every track its `GENRE` tag this way, the API served the genres of every track of a sample of about 400 tracks as the database held them (`GET /library/metadata/{ids}`, tested).
 
 ### 4.7 Track artist
 
@@ -160,3 +166,18 @@ The track artist is `original_title` of the track row. It can be empty or equal 
 - `play_queues` has a row for each queue that a client made. Queue rows have no list of albums, only `play_queue_items`.
 
 - Sonos plays are recorded under the device identifier of the speaker.
+
+### 4.11 Text columns and the search index
+
+- The title columns that feed the search index (`title`, `title_sort`, and `original_title`) hold an empty text when they have no value, never `NULL`. In Plex's backup of 2026-12-18 no row of `metadata_items` (265,652) held `NULL` in any of the three, and 215,916 music rows held an empty `original_title`. Plex's search tokenizer fails on a `NULL` in these columns, so a write must use an empty text (tested with Plex's SQLite program).
+
+- The text of the search index (`fts4_metadata_titles_icu`) is not a copy of the title columns. Plex's scanner adds more text to it, such as the names of the artist and the album, so 241,713 rows of an untouched library database differ from their title columns. A check of the search index can test only that every item has an entry and that every entry has an item.
+
+### 4.12 The settings of a library
+
+- `library_sections.user_fields` holds the settings of a library as JSON text. The keys that start with `pr:` are the settings that the owner chooses (for a music library: `pr:albumPosters`, `pr:albumReviews`, `pr:albumSort`, `pr:artistBios`, `pr:augmentWithSharedContent`, `pr:genres`, `pr:popularTracks`, and `pr:respectTags`). The keys that start with `pv:` are values that Plex keeps for itself (`pv:lastBlurHashChangedAt` and `pv:lastUltraBlurChangedAt`). The key `url` repeats every key in one text.
+
+- Plex changes the `pv:` values itself. After a scan of section 10 on the test server, `pv:lastBlurHashChangedAt` of that section had a new value (tested).
+
+- Plex also changes `metadata_items.updated_at` of some rows of other libraries when it starts. In a full run on the test server, `updated_at` of one row of section 14 (a library that the run does not touch) changed between the repair and the stop after the server's start (tested; the other columns of the row stayed the same). In another run, a start of the test server changed four columns of section 14: `updated_at`, `index`, and `extra_data` of a collection row (the child count in `extra_data` went from 41 to 38), and `absolute_index` of 3 other rows (from `NULL` to 1) (tested, compared with Plex's own backup of 2026-12-18, the input of the run). So a check that another library stayed the same must read the file before Plex starts on it.
+

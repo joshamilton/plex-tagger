@@ -461,3 +461,99 @@ def run_main(monkeypatch) -> Callable[[list[str]], int]:
         return 0
 
     return run
+
+################################################################################
+### A small Plex library for the repair
+################################################################################
+
+# The schema of the fake Plex library: the columns of the real tables that the repair reads or writes. The real
+# indexes that sort with icu_root and the search index are left out, because a standard SQLite lacks them.
+PLEX_SCHEMA = """
+CREATE TABLE library_sections (id INTEGER PRIMARY KEY, name TEXT, section_type INTEGER, language TEXT, agent TEXT,
+    user_fields TEXT, created_at INTEGER, updated_at INTEGER, scanned_at INTEGER, changed_at INTEGER,
+    content_changed_at INTEGER);
+CREATE TABLE section_locations (id INTEGER PRIMARY KEY, library_section_id INTEGER, root_path TEXT);
+CREATE TABLE metadata_items (id INTEGER PRIMARY KEY AUTOINCREMENT, library_section_id INTEGER, parent_id INTEGER,
+    metadata_type INTEGER, guid TEXT, media_item_count INTEGER, title TEXT, title_sort TEXT, original_title TEXT,
+    studio TEXT, rating FLOAT, tagline TEXT, summary TEXT, content_rating TEXT, "index" INTEGER, absolute_index INTEGER,
+    duration INTEGER, user_thumb_url TEXT, user_art_url TEXT, user_banner_url TEXT, user_music_url TEXT,
+    user_fields TEXT, tags_genre TEXT, tags_collection TEXT, originally_available_at INTEGER, available_at INTEGER,
+    expires_at INTEGER, refreshed_at INTEGER, year INTEGER, added_at INTEGER, created_at INTEGER, updated_at INTEGER,
+    deleted_at INTEGER, tags_country TEXT, extra_data TEXT, hash TEXT, audience_rating FLOAT, changed_at INTEGER,
+    resources_changed_at INTEGER, slug TEXT, user_clear_logo_url TEXT, user_square_art_url TEXT);
+CREATE TABLE tags (id INTEGER PRIMARY KEY, tag TEXT COLLATE NOCASE, tag_type INTEGER, created_at INTEGER,
+    updated_at INTEGER);
+CREATE TABLE taggings (id INTEGER PRIMARY KEY, metadata_item_id INTEGER, tag_id INTEGER, "index" INTEGER,
+    created_at INTEGER);
+CREATE TABLE media_items (id INTEGER PRIMARY KEY, library_section_id INTEGER, metadata_item_id INTEGER);
+CREATE TABLE media_parts (id INTEGER PRIMARY KEY, media_item_id INTEGER, file TEXT);
+CREATE TABLE media_streams (id INTEGER PRIMARY KEY, media_item_id INTEGER, media_part_id INTEGER);
+CREATE TABLE metadata_item_settings (id INTEGER PRIMARY KEY, guid TEXT);
+CREATE TABLE metadata_item_views (id INTEGER PRIMARY KEY, library_section_id INTEGER, guid TEXT);
+CREATE TABLE play_queues (id INTEGER PRIMARY KEY);
+CREATE TABLE play_queue_items (id INTEGER PRIMARY KEY, play_queue_id INTEGER, metadata_item_id INTEGER);
+"""
+LOSSLESS_FOLDER = "/volume1/TheLibrary/Audio/Lossless"
+
+
+def plex_row(connection: sqlite3.Connection, row_id: int, section: int, item_type: int, parent: Optional[int],
+             title: str, **values) -> None:
+    """Insert one row of metadata_items as Plex writes it (an empty text, not NULL, in the text columns)."""
+    row = {
+        "id": row_id, "library_section_id": section, "parent_id": parent, "metadata_type": item_type,
+        "guid": f"com.plexapp.agents.none://{row_id}?lang=xn", "media_item_count": 0, "title": title,
+        "title_sort": title, "original_title": "", "studio": "", "tagline": "", "summary": "", "content_rating": "",
+        "user_thumb_url": "", "user_art_url": "", "user_banner_url": "", "user_music_url": "", "user_fields": "",
+        "tags_genre": "", "tags_collection": "", "tags_country": "", "added_at": 1000 + row_id, "created_at": 1000,
+        "updated_at": 1000, "changed_at": 50 + row_id, "slug": "", "user_clear_logo_url": "",
+        "user_square_art_url": "",
+    }
+    row.update(values)
+    connection.execute(
+        f"INSERT INTO metadata_items ({', '.join(chr(34) + name + chr(34) for name in row)}) "
+        f"VALUES ({', '.join('?' for _ in row)})", list(row.values()),
+    )
+
+
+def add_track_file(connection: sqlite3.Connection, track_id: int, section: int, path: str) -> None:
+    """Give a track row its media item, part, and stream (the ids follow the track id)."""
+    connection.execute("INSERT INTO media_items VALUES (?, ?, ?)", (track_id, section, track_id))
+    connection.execute("INSERT INTO media_parts VALUES (?, ?, ?)", (track_id, track_id, f"{LOSSLESS_FOLDER}/{path}"))
+    connection.execute("INSERT INTO media_streams VALUES (?, ?, ?)", (track_id, track_id, track_id))
+
+
+def build_plex_library(path: Path, rows: Callable[[sqlite3.Connection], None]) -> Path:
+    """Build a fake Plex library database: section 10 (Lossless, music), section 3 (TV), and the given rows.
+
+    Section 3 holds one show (row 900) with a media item and a view, so a check can see that it stays the same.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.unlink(missing_ok=True)
+    connection = sqlite3.connect(path)
+    connection.executescript(PLEX_SCHEMA)
+    connection.execute("INSERT INTO library_sections VALUES (10, 'Lossless', 8, 'xn', 'tv.plex.agents.none', '', 1, 1, 1, 1, 1)")
+    connection.execute("INSERT INTO library_sections VALUES (3, 'TV Shows', 2, 'en-US', 'tv.plex.agents.series', '', 1, 1, 1, 1, 1)")
+    connection.execute("INSERT INTO section_locations VALUES (1, 10, ?)", (LOSSLESS_FOLDER,))
+    connection.execute("INSERT INTO section_locations VALUES (2, 3, '/volume1/TheLibrary/Video/TV Shows')")
+    plex_row(connection, 900, 3, 2, None, "A show", guid="plex://show/1")
+    connection.execute("INSERT INTO media_items VALUES (900, 3, 900)")
+    connection.execute("INSERT INTO metadata_item_views (library_section_id, guid) VALUES (3, 'plex://show/1')")
+    connection.execute("INSERT INTO metadata_item_settings (guid) VALUES ('plex://show/1')")
+    rows(connection)
+    connection.commit()
+    connection.close()
+    return path
+
+
+def build_blobs(path: Path, stream_ids: list[int]) -> Path:
+    """Build a fake blobs database with one blob for each media stream id."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.unlink(missing_ok=True)
+    connection = sqlite3.connect(path)
+    connection.execute("CREATE TABLE blobs (id INTEGER PRIMARY KEY, linked_type TEXT, linked_id INTEGER, blob BLOB)")
+    connection.executemany(
+        "INSERT INTO blobs (linked_type, linked_id, blob) VALUES ('media_stream', ?, x'00')", [(i,) for i in stream_ids]
+    )
+    connection.commit()
+    connection.close()
+    return path

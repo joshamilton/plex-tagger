@@ -236,13 +236,6 @@ def test_the_counts_and_the_refreshing_check_wait_longer_than_other_calls(fake_s
     assert seen == [("all", 1800), ("sections", 180), ("sections", 30)]
 
 
-def test_analyzed_tracks_are_counted_with_a_filter_on_the_duration(fake_server):
-    fake_server.canned[("GET", "/library/sections/10/all")] = (200, {"MediaContainer": {"size": 0, "totalSize": 82}})
-    assert PlexClient(fake_server.url, FAKE_TOKEN).count_analyzed_tracks(10) == 82
-    assert query_of(fake_server, "GET", "/library/sections/10/all") == {
-        "type": ["10"], "duration>>": ["0"], "X-Plex-Container-Start": ["0"], "X-Plex-Container-Size": ["0"],
-    }
-
 
 def test_a_refreshing_check_of_a_library_that_is_not_there_answers_with_status_404(fake_server):
     fake_server.canned[("GET", "/library/sections")] = (200, SECTIONS)
@@ -282,115 +275,16 @@ def test_empty_trash_sends_a_put_and_ignores_a_late_answer(fake_server):
     assert fake_server.requests[-1][:2] == ("PUT", "/library/sections/10/emptyTrash")
 
 
-def test_a_music_library_is_created_and_its_two_settings_are_set(fake_server):
-    answers = iter([SECTIONS, {"MediaContainer": {"Directory": SECTIONS["MediaContainer"]["Directory"] + [
-        {"key": "40", "title": "t", "agent": "a", "language": "xn", "Location": []}]}}])
-    client = PlexClient(fake_server.url, FAKE_TOKEN)
-    client.list_sections = lambda: list(next(answers)["MediaContainer"]["Directory"])
-    fake_server.canned[("POST", "/library/sections")] = (201, None)
-    fake_server.canned[("PUT", "/library/sections/40/prefs")] = (200, None)
-    assert client.create_music_section("rebuild-test-x", ["/a", "/b"]) == 40
-    assert query_of(fake_server, "POST", "/library/sections") == {
-        "name": ["rebuild-test-x"], "type": ["artist"], "agent": ["com.plexapp.agents.none"],
-        "scanner": ["Plex Music Scanner"], "language": ["xn"], "location": ["/a", "/b"],
-    }
-    puts = [path for method, path, _ in fake_server.requests if method == "PUT"]
-    assert puts == ["/library/sections/40/prefs?albumSort=1", "/library/sections/40/prefs?augmentWithSharedContent=false"]
-
-
-def test_a_created_library_that_is_not_in_the_list_raises(fake_server):
-    client = PlexClient(fake_server.url, FAKE_TOKEN)
-    client.list_sections = lambda: SECTIONS["MediaContainer"]["Directory"]
-    fake_server.canned[("POST", "/library/sections")] = (201, None)
-    with pytest.raises(PlexServerError, match="0 new libraries"):
-        client.create_music_section("x", ["/a"])
-
-
-def test_a_library_is_deleted_by_its_id(fake_server):
-    fake_server.canned[("DELETE", "/library/sections/40")] = (200, None)
-    PlexClient(fake_server.url, FAKE_TOKEN).delete_section(40)
-    assert fake_server.requests[-1][:2] == ("DELETE", "/library/sections/40")
 
 ################################################################################
-### Fill calls
+### The token in the path
 ################################################################################
-
-def fill_query(fake_server, call):
-    fake_server.canned[("PUT", "/library/sections/10/all")] = (200, None)
-    call(PlexClient(fake_server.url, FAKE_TOKEN))
-    return query_of(fake_server, "PUT", "/library/sections/10/all")
-
-
-def test_the_date_call_sets_and_locks_the_date_of_the_listed_items(fake_server):
-    query = fill_query(fake_server, lambda client: client.set_date(10, 10, [1, 2, 3], "1999-01-01"))
-    assert query == {
-        "type": ["10"], "id": ["1,2,3"], "originallyAvailableAt.value": ["1999-01-01"],
-        "originallyAvailableAt.locked": ["1"],
-    }
-
-
-def test_the_genre_call_adds_the_genres_in_order_and_locks_them(fake_server):
-    query = fill_query(fake_server, lambda client: client.set_genres(10, 9, [5], ["Rock", "Blues"]))
-    assert query == {
-        "type": ["9"], "id": ["5"], "genre[0].tag.tag": ["Rock"], "genre[1].tag.tag": ["Blues"], "genre.locked": ["1"],
-    }
-
-
-def test_the_removal_of_a_tag_names_one_tag_and_locks_the_field(fake_server):
-    query = fill_query(fake_server, lambda client: client.remove_tag(10, 10, [5], "mood", "Calm"))
-    assert query == {"type": ["10"], "id": ["5"], "mood[].tag.tag-": ["Calm"], "mood.locked": ["1"]}
-
-
-@pytest.mark.parametrize("field", ["studio", "contentRating", "thumb", "squareArt"])
-def test_a_value_or_a_picture_is_cleared_with_an_empty_value_and_a_lock(fake_server, field):
-    query = fill_query(fake_server, lambda client: client.clear_value(10, 9, [5, 6], field))
-    assert query == {"type": ["9"], "id": ["5,6"], f"{field}.value": [""], f"{field}.locked": ["1"]}
-
-
-def test_the_genre_removal_names_the_genre_to_remove(fake_server):
-    query = fill_query(fake_server, lambda client: client.remove_genre(10, 8, [5, 6], "Indie"))
-    assert query == {"type": ["8"], "id": ["5,6"], "genre[].tag.tag-": ["Indie"], "genre.locked": ["1"]}
-
-
-def test_the_track_artist_call_sets_original_title_and_locks_it(fake_server):
-    query = fill_query(fake_server, lambda client: client.set_track_artist(10, [7, 8], "Dolphy, Eric"))
-    assert query == {"type": ["10"], "id": ["7,8"], "originalTitle.value": ["Dolphy, Eric"], "originalTitle.locked": ["1"]}
-
-
-def test_the_disc_call_sets_absolute_index_and_locks_it(fake_server):
-    query = fill_query(fake_server, lambda client: client.set_disc(10, [7, 8], 2))
-    assert query == {"type": ["10"], "id": ["7,8"], "absoluteIndex.value": ["2"], "absoluteIndex.locked": ["1"]}
-
-
-def test_the_disc_call_with_no_disc_sends_an_empty_value_and_the_lock(fake_server):
-    query = fill_query(fake_server, lambda client: client.set_disc(10, [7], None))
-    assert query == {"type": ["10"], "id": ["7"], "absoluteIndex.value": [""], "absoluteIndex.locked": ["1"]}
-
-
-def test_the_track_number_call_sets_index_and_locks_it(fake_server):
-    query = fill_query(fake_server, lambda client: client.set_track_number(10, [7, 8], 12))
-    assert query == {"type": ["10"], "id": ["7,8"], "index.value": ["12"], "index.locked": ["1"]}
-
-
-def test_the_track_title_call_sets_the_title_and_locks_it(fake_server):
-    query = fill_query(fake_server, lambda client: client.set_track_title(10, [7], "Song & Dance"))
-    assert query == {"type": ["10"], "id": ["7"], "title.value": ["Song & Dance"], "title.locked": ["1"]}
-
-
-def test_the_rename_call_sets_the_title_of_one_item_and_locks_it(fake_server):
-    fake_server.canned[("PUT", "/library/metadata/12")] = (200, None)
-    PlexClient(fake_server.url, FAKE_TOKEN).set_item_title(12, "Best Of")
-    assert query_of(fake_server, "PUT", "/library/metadata/12") == {"title.value": ["Best Of"], "title.locked": ["1"]}
-
-
-def test_the_sort_title_call_sets_one_item_and_locks_it(fake_server):
-    query = fill_query(fake_server, lambda client: client.set_sort_title(10, 9, 12, "Best Of"))
-    assert query == {"type": ["9"], "id": ["12"], "titleSort.value": ["Best Of"], "titleSort.locked": ["1"]}
 
 
 def test_the_token_is_not_in_the_path_of_any_call(fake_server):
-    fake_server.canned[("PUT", "/library/sections/10/all")] = (200, None)
-    PlexClient(fake_server.url, FAKE_TOKEN).set_sort_title(10, 9, 12, "x")
+    fake_server.canned[("GET", "/library/sections/10/refresh")] = (200, None)
+    PlexClient(fake_server.url, FAKE_TOKEN).scan_folder(10, "/volume1/TheLibrary/Audio/Lossless/A")
+    assert fake_server.requests
     assert all(FAKE_TOKEN not in path for _, path, _ in fake_server.requests)
 
 ################################################################################
@@ -423,34 +317,6 @@ def test_the_token_filter_removes_the_token_from_messages_and_tracebacks(tmp_pat
     assert text.count("[token removed]") == 3
 
 
-def off_query(fake_server, call):
-    fake_server.canned[("PUT", "/library/sections/10/all")] = (200, None)
-    call(PlexClient(fake_server.url, FAKE_TOKEN, lock_fields=False))
-    return query_of(fake_server, "PUT", "/library/sections/10/all")
-
-
-@pytest.mark.parametrize("call, name", [
-    (lambda client: client.set_date(10, 10, [1], "1999-01-01"), "originallyAvailableAt"),
-    (lambda client: client.set_genres(10, 9, [1], ["Rock"]), "genre"),
-    (lambda client: client.remove_tag(10, 10, [1], "mood", "Calm"), "mood"),
-    (lambda client: client.clear_value(10, 9, [1], "summary"), "summary"),
-    (lambda client: client.set_track_artist(10, [1], "A"), "originalTitle"),
-    (lambda client: client.set_disc(10, [1], 2), "absoluteIndex"),
-    (lambda client: client.set_track_number(10, [1], 3), "index"),
-    (lambda client: client.set_track_title(10, [1], "T"), "title"),
-    (lambda client: client.set_sort_title(10, 9, 1, "T"), "titleSort"),
-])
-def test_with_locks_off_each_call_sends_the_unlock_in_place_of_the_lock(fake_server, call, name):
-    query = off_query(fake_server, call)
-    assert query[f"{name}.locked"] == ["0"]
-    assert not [key for key, value in query.items() if key.endswith(".locked") and value == ["1"]]
-
-
-def test_with_locks_off_the_rename_unlocks_the_title(fake_server):
-    fake_server.canned[("PUT", "/library/metadata/12")] = (200, None)
-    PlexClient(fake_server.url, FAKE_TOKEN, lock_fields=False).set_item_title(12, "Best Of")
-    assert query_of(fake_server, "PUT", "/library/metadata/12") == {"title.value": ["Best Of"], "title.locked": ["0"]}
-
 
 ################################################################################
 ### Counts from the database file
@@ -478,8 +344,6 @@ def test_the_counts_are_read_from_the_database_file_and_not_from_the_api(tmp_pat
     client = PlexClient("http://127.0.0.1:1", FAKE_TOKEN, database_file=database)
     assert [client.count_items(10, item_type) for item_type in (8, 9, 10)] == [1, 2, 3]
     assert client.count_items(20, 10) == 1
-    # Two media items of one track count once. A media item without a duration does not count.
-    assert client.count_analyzed_tracks(10) == 2
     assert client.database_file == database
 
 
@@ -528,7 +392,7 @@ def test_after_a_failed_read_of_the_file_the_api_gives_the_counts_from_then_on(f
     client = PlexClient(fake_server.url, FAKE_TOKEN, database_file=broken)
     with caplog.at_level(logging.WARNING):
         assert client.count_items(10, 10) == 7
-        assert client.count_analyzed_tracks(10) == 7
+        assert client.count_items(10, 9) == 7
     assert client.database_file is None
     assert caplog.text.count("the counts of the API are used from now on") == 1
 
@@ -632,7 +496,7 @@ def test_the_folders_of_a_library_are_set_again_after_a_500(monkeypatch):
 def test_the_calls_that_add_something_are_not_repeated(monkeypatch):
     client, sent, sleeps = busy_client(monkeypatch, [PlexServerError("failed", 500)])
     with pytest.raises(PlexServerError):
-        client.merge_items(1, [2])
+        client.empty_trash(10)
     assert len(sent) == 1 and sleeps == []
 
 

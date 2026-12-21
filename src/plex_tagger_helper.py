@@ -91,6 +91,7 @@ def setup_logging(log_level: str = "INFO", log_file: Optional[Path] = None) -> N
         # notices go to the log only, so that they do not break into the line of a bar.
         console = logging.StreamHandler(sys.stderr)
         console.setLevel(logging.ERROR)
+        console.setFormatter(logging.Formatter("%(levelname)s: %(message)s"))
         handlers.append(console)
 
     logging.basicConfig(
