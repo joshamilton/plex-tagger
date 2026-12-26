@@ -1,6 +1,6 @@
 # Plex database findings
 
-This document describes how the Plex databases hold the metadata of music libraries: which tables and columns exist, what they contain, and how they link. The findings come from a copy of the live databases. Every statement was shown by a query on the copy.
+This document describes how the Plex databases hold the metadata of music libraries: which tables and columns exist, what they contain, and how they link. It also describes where Plex keeps the picture files of an item. The findings come from a copy of the live databases, and for files and API answers from the server. Statements about the database were shown by a query on a copy.
 
 ## 1. The two databases
 
@@ -21,6 +21,8 @@ This document describes how the Plex databases hold the metadata of music librar
 - A server has libraries of at least three types: movie, TV, and music. `library_sections` lists the existing libraries. A deleted library is not in the table, but other tables can keep rows with its id.
 
 - Music items are all in `metadata_items`. The column `metadata_type` says what an item is: 8 for an artist, 9 for an album, 10 for a track.
+
+- A movie is one `metadata_items` row with `metadata_type` 1. Its file is found the same way as the file of a track (below).
 
 - `parent_id` links a track to its album row and an album to its artist row.
 
@@ -110,6 +112,10 @@ The tag types in `tags.tag_type` are: 1 genre, 2 collection, 8 country, 11 label
 
 `user_fields` holds the locked fields of an item. It is empty when no field is locked. A locked item has text such as `lockedFields=13|14`, with the lock numbers separated by `|`. An item whose fields were all unlocked through the API can hold `lockedFields=` with an empty list, which also means no lock (Plex's backup of 2026-12-18 had 17,893 such music rows: every Lossy track, 250 Lossy albums, 10 Lossy artists, and 2 Lossless albums, nearly all last updated by the API calls of the old utility on 2026-12-17). The repair writes an empty text in its place.
 
+- Lock 9 is the poster (`thumb`) and lock 10 is the background (`art`) (tested on movie items: locking the two fields through the API added these numbers).
+
+- On one movie item, the API listed ten locked names in an order that matched the ten numbers in ascending order: `title` 1, `titleSort` 2, `studio` 4, `summary` 7, `contentRating` 8, `thumb` 9, `originallyAvailableAt` 13, `year` 14, `genre` 15, and `collection` 16. Apart from 9 and 10, and the numbers in `docs/plex-access.md`, it is not tested that the order gives the right pairs.
+
 ### 4.5 Sort titles
 
 `title_sort` is filled for all music items. Plex removes a leading article or an opening quote, and replaces accented letters with plain letters, so the sort title can differ from `title`.
@@ -137,6 +143,28 @@ The track artist is `original_title` of the track row. It can be empty or equal 
 - The text and number fields that the Plex editor shows (`summary`, `studio`, `tagline`, `content_rating`, `audience_rating`, `rating`) are columns of `metadata_items`. An empty text field holds an empty text or `NULL`, and an empty number field holds `NULL`. The tag fields (mood, style, label, format, subformat, collection, country, and similar) are rows of `taggings` joined to `tags` by the tag type. The text columns `tags_collection` and `tags_country` hold a copy of the names, separated by `|`.
 
 - The images are files on the NAS, not in the database. An album row has a `hash`. Its files are under `Metadata/Albums/<first character of hash>/<rest of hash>.bundle/Contents/`. For an album with a poster, the folders `com.plexapp.agents.localmedia/posters`, `_stored/posters`, and `_combined/posters` each hold the image. For an album without a poster they hold no image.
+
+- The database holds only the URL of the selected picture. A picture that is not selected has no row and no reference in either database (every readable table was searched for the file names of the pictures of two movie items; the full-text and `spellfix` tables were not read).
+
+- The files of a movie item are in two bundles. Folder paths here are relative to the `Plex Media Server` folder. The item bundle is named by `metadata_items.hash`: `Metadata/Movies/<first character>/<rest>.bundle`. The media bundle is named by `media_parts.hash`: `Media/localhost/<first character>/<rest>.bundle`.
+
+    | Folder in the bundle | Holds | URL in `user_thumb_url` or `user_art_url` |
+    |---|---|---|
+    | Item bundle, `Uploads/posters/` | Uploaded posters. The file name is the SHA-1 of the file. | `upload://posters/<name>` |
+    | Item bundle, `Contents/<agent>/posters/` and `art/` | Pictures that the agent downloaded | |
+    | Item bundle, `Contents/_stored/posters/` and `art/` | A second copy of the downloaded pictures, named `<agent>_<name>` | |
+    | Item bundle, `Contents/_combined/posters/` and `art/` | Relative symbolic links into `_stored` | `metadata://posters/<agent>_<name>`, `metadata://art/<agent>_<name>` |
+    | Media bundle, `Contents/Thumbnails/thumb1.jpg` and `Contents/Art/art1.jpg` | A poster and a background taken from the video | `media://<first character>/<rest>.bundle/Contents/Art/art1.jpg` (seen for a background) |
+
+- The files `Contents/<agent>/Info.xml` and `Contents/_combined/Info.xml` of the item bundle list the downloaded pictures in the elements `art` and `posters`, with the address each one came from.
+
+- The pictures that Plex offers for an item are the files of this table. On two movie items, the counts of the API lists (`docs/plex-access.md`) equalled the files on disk.
+
+- `Cache/PhotoTranscoder/` holds resized copies of pictures. How a file name there is derived is not known. The copies of the pictures of an item were found by picture content: with each image reduced to 12 by 12 RGB pixels, the copies differed from their source by a mean of under 2 levels (of 255), and the next closest cache file by more than 20.
+
+- `metadata_items.extra_data` holds placeholders that are made from the selected pictures: `pv:thumbBlurHash`, `pv:artBlurHash`, `pv:blurHashesChangedAt`, the four colors `pv:ultraBlurTopLeft`, `pv:ultraBlurTopRight`, `pv:ultraBlurBottomLeft`, and `pv:ultraBlurBottomRight`, and `pv:ultraBlurChangestamp`. The key `url` of the same column repeats them. They stay after the pictures are cleared and their files are deleted (tested).
+
+- The server log has a line for each uploaded poster (`POST /library/metadata/{id}/posters`) with the address of the client.
 
 ### 4.9 Play history
 

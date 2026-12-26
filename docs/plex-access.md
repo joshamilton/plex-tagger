@@ -1,6 +1,7 @@
 # Ways to change the Plex database
 
 This document says how the utility can change the metadata of the music libraries, and what each way can and cannot do. There are two ways: SQL on the database file, and the Plex HTTP API.
+
 ## 1. Why SQL is limited
 
 1. Plex builds its own SQLite with two features that standard SQLite lacks: a full-text tokenizer named `collating`, and the `spellfix1` module. Plex also uses the collation `icu_root`. The Plex program holds the tokenizer in its own code.
@@ -63,7 +64,7 @@ This document says how the utility can change the metadata of the music librarie
 
 ## 3. The Plex HTTP API
 
-Source: the reference at https://developer.plex.tv/pms/. Every call needs an admin token in the header `X-Plex-Token`. Plex does the write with its own SQLite, so the search index stays correct and Plex does not need to stop.
+Source: the reference at https://developer.plex.tv/pms/. Every call needs an admin token in the header `X-Plex-Token`. Plex does the write with its own SQLite, so the search index stays correct and Plex does not need to stop. The token of a server is the attribute `PlexOnlineToken` in its `Preferences.xml`. Never print or log it.
 
 1. Edit an item: `PUT /library/metadata/{ids}` sets fields, such as `title` and a sort title, from query arguments. The reference does not list the field names. Its example uses `title=A New Title&sortTitle=New Title`.
 
@@ -76,6 +77,8 @@ Source: the reference at https://developer.plex.tv/pms/. Every call needs an adm
 5. Delete an item: `DELETE /library/metadata/{ids}` deletes the item "and its media". Not tested: whether that deletes files on disk. `PUT /library/sections/{id}/emptyTrash` permanently removes the metadata of missing media.
 
 6. Artwork: `POST /library/metadata/{id}/{posters|arts|banners|themes|clearLogos|squareArts}` with the bytes of an image as the body sets `user_thumb_url`, `user_art_url`, `user_banner_url`, `user_music_url`, `user_clear_logo_url`, and `user_square_art_url` (tested on an artist, an album, and a track). The form with `?url=<address>` answered 502 for an address on the local network. To clear a picture, see item 8 (clearing fields).
+    - `GET /library/metadata/{id}/posters` and `GET /library/metadata/{id}/arts` list the pictures that Plex offers for an item. The `ratingKey` of an entry starts with `upload://` (uploaded), `metadata://` (downloaded by an agent), or `media://` (taken from the video) (tested on movie items).
+    - On movie items, `PUT /library/sections/{id}/all?type=1&id=<id>&thumb.value=&thumb.locked=1&art.value=&art.locked=1` answered 200, emptied `user_thumb_url` and `user_art_url`, and locked both, also when `thumb` was locked before (tested on a running server). No other item of the library lost a picture. The item then answers with no `thumb`, `art`, or `Image` entry, and still with `UltraBlurColors`. The two lists above do not change: the files stay until they are deleted (section 6). Always send `id` (item 2).
 
 7. Playback history: `GET /status/sessions/history` lists entries and `DELETE /status/sessions/history/{historyId}` deletes one. No call clears all entries. No call is documented for `metadata_item_settings` or the play queues.
 
